@@ -1,0 +1,202 @@
+#+TITLE: org-live — Live HTML preview for Org buffers
+#+AUTHOR: Aaron Cooley
+#+OPTIONS: toc:t num:nil
+
+* Overview
+
+=org-live= is an Emacs package that gives Org-mode buffers a live HTML
+preview in the system browser, with a pluggable theme registry. Two
+preview flavors:
+
+- =org-live-preview-mode= — buffer-local minor mode. On every save,
+  exports the buffer to a sibling =.html= file with a meta-refresh tag
+  and opens it in the system browser. The browser auto-reloads on the
+  next save. Closest analog to =grip-mode= for Markdown.
+- =org-live-keystroke-preview= — toggle command. Wraps =impatient-mode=
+  + =simple-httpd= for keystroke-level live preview served over HTTP.
+  Heavier on CPU than the save-triggered flavor; updates as you type.
+
+Both share a buffer-local theme that you can cycle with
+=org-live-cycle-theme=.
+
+* Built-in themes
+
+After =(require 'org-live)= you get four themes, registered in cycle order:
+
+| Theme        | Description                                              |
+|--------------+----------------------------------------------------------|
+| =readtheorg= | ReadTheOrg theme (sticky sidebar TOC, modern fonts)      |
+| =bigblow=    | Bigblow theme (collapsible body headings, dashboard JS)  |
+| =plain=      | Org's built-in default stylesheet                        |
+| =bare=       | No styling at all                                        |
+
+External packages (e.g., =cohere-css=) can register additional themes via
+=org-live-register-theme=.
+
+* Installation
+
+Not (yet) on MELPA. To install from source:
+
+#+begin_src elisp
+(use-package org-live
+  :load-path "~/source/org-live"
+  :commands (org-live-preview-mode
+             org-live-keystroke-preview
+             org-live-cycle-theme))
+#+end_src
+
+You can bind the entry points wherever you like. Suggested for Spacemacs:
+
+#+begin_src elisp
+(with-eval-after-load 'org
+  (spacemacs/declare-prefix-for-mode 'org-mode "mP" "preview-html")
+  (spacemacs/set-leader-keys-for-major-mode 'org-mode
+    "P p" #'org-live-preview-mode
+    "P l" #'org-live-keystroke-preview
+    "P t" #'org-live-cycle-theme))
+#+end_src
+
+For vanilla Emacs:
+
+#+begin_src elisp
+(define-key org-mode-map (kbd "C-c P p") #'org-live-preview-mode)
+(define-key org-mode-map (kbd "C-c P l") #'org-live-keystroke-preview)
+(define-key org-mode-map (kbd "C-c P t") #'org-live-cycle-theme)
+#+end_src
+
+* Configuration
+
+** Default theme
+
+#+begin_src elisp
+(setq org-live-default-theme 'readtheorg)  ; or any registered theme
+#+end_src
+
+The default is resolved at preview time, so it's safe to set before
+any theme package loads.
+
+** Meta-refresh interval
+
+#+begin_src elisp
+(setq org-live-meta-refresh-interval 2)  ; seconds (positive number)
+#+end_src
+
+Used only by =org-live-preview-mode= (the save-triggered flavor). The
+exported HTML embeds =<meta http-equiv="refresh" content="N">= so the
+browser auto-reloads every N seconds.
+
+** Theme-change hook
+
+#+begin_src elisp
+(add-hook 'org-live-theme-change-hook
+          (lambda (new-theme)
+            (message "Cohere style: %s" new-theme)))
+#+end_src
+
+* Public API
+
+** Functions
+
+| Symbol                                | Purpose                                                |
+|---------------------------------------+--------------------------------------------------------|
+| =org-live-preview-mode=               | Save-triggered preview minor mode                      |
+| =org-live-keystroke-preview=          | Keystroke-level preview toggle                         |
+| =org-live-cycle-theme=                | Cycle current buffer's theme                           |
+| =org-live-register-theme=             | Register a new theme (for external packages)           |
+| =org-live-unregister-theme=           | Remove a theme                                         |
+| =org-live-set-cycle-order=            | Reorder cycle without re-registering                   |
+| =org-live-list-themes=                | List of registered theme symbols                       |
+| =org-live-theme-head=                 | Head string for a theme                                |
+| =org-live-theme-property=             | Generic plist accessor                                 |
+| =org-live-theme-registered-p=         | Predicate                                              |
+| =org-live-theme-uses-default-style-p= | Predicate for =:default= themes                        |
+| =org-live-preview-active-p=           | Predicate for "any preview active in current buffer"   |
+
+** Variables
+
+| Symbol                            | Type           | Purpose                                  |
+|-----------------------------------+----------------+------------------------------------------|
+| =org-live-default-theme=          | =defcustom=    | Default theme (workspace-wide)           |
+| =org-live-meta-refresh-interval=  | =defcustom=    | Seconds between browser auto-reloads     |
+| =org-live-current-theme=          | =defvar-local= | Active theme for this buffer             |
+| =org-live-theme-change-hook=      | hook           | Run on cycle, args: (new-theme-symbol)   |
+
+* Writing a theme
+
+A theme is a head string (or =:default= flag) injected into the exported
+HTML's =<head>=. Register at top level of your package:
+
+#+begin_src elisp
+(with-eval-after-load 'org-live
+  (org-live-register-theme 'my-theme
+   :head-string
+   (concat
+    "<link rel='stylesheet' href='https://example.com/my-theme.css'/>\n"
+    "<style>body { font-family: 'Inter', sans-serif; }</style>\n")
+   :description "My custom theme"))
+#+end_src
+
+Plist keys:
+- =:head-string= (string) — HTML to inject into =<head>=. Required unless =:default=.
+- =:default= (boolean) — Use Org's built-in stylesheet/scripts. Mutually exclusive with =:head-string=.
+- =:description= (string, optional) — Human-readable description.
+- =:export-options= (plist, optional) — Override =org-export-as= options for this theme. Merged shallowly over =:with-toc t :html-self-link-headlines nil=.
+
+To make your theme the default after registration:
+
+#+begin_src elisp
+(setq org-live-default-theme 'my-theme)
+#+end_src
+
+To control cycle order (place your themes first, others retain relative
+order behind):
+
+#+begin_src elisp
+(org-live-set-cycle-order '(my-theme my-other-theme))
+#+end_src
+
+* Development
+
+** Build
+
+#+begin_src sh
+make test    # ERT test suite (23 tests)
+make lint    # package-lint + byte-compile-error-on-warn + checkdoc
+make compile # byte-compile with warnings-as-errors
+make clean   # remove .eldev cache
+#+end_src
+
+Requires =eldev=:
+
+#+begin_src sh
+curl -fsSL https://raw.github.com/emacs-eldev/eldev/master/webinstall/eldev | sh
+#+end_src
+
+** Running the test fixture manually
+
+#+begin_src elisp
+(find-file "test/fixtures/showcase.org")
+M-x org-live-preview-mode RET
+M-x org-live-cycle-theme RET   ; iterate themes
+#+end_src
+
+* Caveats
+
+- Built-in themes (=readtheorg=, =bigblow=) load CSS/JS from CDNs at
+  preview time. Network-restricted environments will see unstyled
+  previews. The =plain= and =bare= themes do not require network
+  access. Custom themes can opt into local-file or CDN delivery as
+  the author chooses.
+- =org-live-keystroke-preview= depends on impatient-mode's internal
+  =imp--on-change= function for forcing a re-render on theme cycle.
+  This is documented in the source as a deliberate coupling.
+
+* License
+
+GPL-3.0-or-later. See =LICENSE=.
+
+* Status
+
+This is a personal-use package extracted from a working Spacemacs
+configuration. It has not been submitted to MELPA. Headers, lint, and
+tests are MELPA-grade should that change.
