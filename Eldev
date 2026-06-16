@@ -1,0 +1,19 @@
+; -*- mode: emacs-lisp; lexical-binding: t -*-
+
+;; Use both GNU ELPA and MELPA so package-lint and other deps are available.
+(eldev-use-package-archive 'gnu-elpa)
+(eldev-use-package-archive 'melpa)
+
+;; Treat the test/ directory as a load root so test files can `require` it.
+(eldev-add-loading-roots 'test "test")
+
+;; Linting: bring in package-lint, plus enable byte-compile warnings as errors
+;; and checkdoc.
+(eldev-add-extra-dependencies 'lint 'package-lint)
+
+;; Local dependency for development: impatient-mode + simple-httpd are listed in
+;; the package's `Package-Requires`, but during local hacking we want them
+;; resolved from MELPA. No extra config needed — the package archives above
+;; provide them.
+
+;; By default, Eldev runs ERT for `eldev test`. That's what we want.

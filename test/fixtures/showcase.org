@@ -1,0 +1,111 @@
+#+TITLE: org-live theme showcase
+#+AUTHOR: Test Fixture
+#+DATE: 2026-06-15
+#+OPTIONS: toc:t num:nil
+#+PROPERTY: header-args:python :results output
+
+This fixture exercises every Org element that =org-live= renders so theme
+authors can smoke-test their work. It is also used by the integration tests
+in =test/org-live-tests.el=.
+
+* Headings hierarchy
+:PROPERTIES:
+:ID:       7c8a5b2e-1d3f-4a6c-9e0d-8b1c2f4a5d6e
+:CREATED:  [2026-06-15 Mon]
+:END:
+
+This top-level heading carries an =:ID:= and a =:CREATED:= property — the
+shape Aaron's roam files use. A theme that breaks =:PROPERTIES:= drawer
+rendering should fail an integration test.
+
+** Sub-section with inline elements
+
+A paragraph with =inline code=, *bold*, /italic/, +strikethrough+, _underline_,
+and an [[https://cohere.com][external link]]. Roam-style internal link:
+[[id:7c8a5b2e-1d3f-4a6c-9e0d-8b1c2f4a5d6e][back to this heading]].
+
+*** Third level
+
+This level renders as H4 in HTML. Themes typically muted/uppercase here.
+
+**** Fourth level
+
+H5 in HTML.
+
+***** Fifth level
+
+H6 in HTML — the floor.
+
+* Code blocks
+
+A Python source block with =htmlize=-style syntax highlighting:
+
+#+begin_src python
+def cohere_palette():
+    return {"accent": "#FF7759", "bg-dark": "#1E1F22"}
+#+end_src
+
+An =example= block (no syntax highlighting):
+
+#+begin_example
+$ make test
+running 17 tests
+all passed
+#+end_example
+
+* Tables
+
+A two-column table with header:
+
+| Hue        | Hex     |
+|------------+---------|
+| Coral 500  | #FF7759 |
+| Azure 500  | #4C6EE6 |
+| Cedar 700  | #2B4239 |
+
+A three-column table with no thead row separator (Org won't emit =<thead>=):
+
+| a | b | c |
+| 1 | 2 | 3 |
+| 4 | 5 | 6 |
+
+* Blockquotes and verse
+
+#+begin_quote
+Design is intelligence made visible.
+#+end_quote
+
+#+begin_verse
+Lines that should preserve
+their hard breaks
+even on narrow viewports.
+#+end_verse
+
+* Lists
+
+Unordered:
+- First item
+- Second item
+  - Nested second
+  - Nested third
+- Fourth item
+
+Ordered:
+1. Step one
+2. Step two
+3. Step three
+
+Definition list:
+- Coral :: Cohere's primary accent color.
+- DM Sans :: Body text font.
+
+* Footnotes and special cases
+
+A line with a footnote reference[fn:1] mid-sentence.
+
+[fn:1] Footnote text lives at the bottom of the rendered HTML.
+
+* Trailing section
+
+The fixture ends here. Themes that need to test postamble rendering can
+inspect the =#postamble= div appended by Org's HTML exporter.
