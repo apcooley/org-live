@@ -606,10 +606,55 @@ in HTML.  This is documented as a deliberate degradation."
             nil)
            (t (cons lo hi))))))))
 
+(defun org-live--past-heading-stars (position)
+  "Return POSITION advanced past any leading heading stars on its line.
+If POSITION sits on or before the leading `*' characters of an Org
+heading line (column 0 through the trailing space after the
+stars), returns the position immediately after `* ' (or `** ',
+`*** ', etc.) so that subsequent insertions at the returned
+position don't split the heading marker.
+
+When POSITION is not on a heading line, or is already past the
+heading marker on a heading line, returns POSITION unchanged.
+This is critical for `org-live--inject-selection-markers':
+inserting `@@html:<span>@@' at column 0 of a heading line breaks
+the heading because the line no longer begins with `*'.
+
+Uses `org-at-heading-p' which works correctly even on a line that
+starts with stars but has the cursor mid-stars."
+  (save-excursion
+    (goto-char position)
+    (if (save-excursion (beginning-of-line) (org-at-heading-p))
+        (let ((line-start (line-beginning-position))
+              (line-end (line-end-position)))
+          ;; Find the position right after the stars + space.
+          (goto-char line-start)
+          (when (looking-at "\\*+[ \t]+")
+            (let ((after-stars (match-end 0)))
+              ;; Only advance if POSITION is at or before the stars+space.
+              (if (< position after-stars)
+                  (min after-stars line-end)
+                position))))
+      position)))
+
 (defun org-live--inject-selection-markers (range)
   "Wrap the buffer text in RANGE with HTML selection-highlight markers.
 RANGE is a cons (BEG . END) of buffer positions in the *current*
 buffer.  No-op when RANGE is nil.
+
+Endpoints that land on or within the leading stars of a heading
+line are advanced past the stars via
+`org-live--past-heading-stars'.  Without this guard, a marker
+inserted at column 0 of a heading line breaks the heading: the
+line no longer begins with `*' so `org-mode' parses it as a
+paragraph, and the entire section is lost from the rendered
+output.  After the guard, marker insertion never disturbs heading
+syntax — the highlight starts at the heading's text content,
+visually equivalent to the user's selection intent.
+
+If both endpoints collapse to the same position after adjustment
+\(e.g. selection was entirely within leading stars), the function
+becomes a no-op.
 
 Inserts the closing marker first to keep BEG's offset stable
 during the second insertion.  Both markers use Org's
@@ -617,14 +662,15 @@ during the second insertion.  Both markers use Org's
 unchanged regardless of surrounding org context (paragraph, list,
 heading, table cell)."
   (when range
-    (let ((beg (car range))
-          (end (cdr range)))
-      (save-excursion
-        (goto-char end)
-        (insert "@@html:</span>@@")
-        (goto-char beg)
-        (insert (format "@@html:<span class=\"%s\">@@"
-                        org-live--selection-class))))))
+    (let* ((beg (org-live--past-heading-stars (car range)))
+           (end (org-live--past-heading-stars (cdr range))))
+      (when (< beg end)
+        (save-excursion
+          (goto-char end)
+          (insert "@@html:</span>@@")
+          (goto-char beg)
+          (insert (format "@@html:<span class=\"%s\">@@"
+                          org-live--selection-class)))))))
 
 (defun org-live--selection-color ()
   "Return the CSS color string for `.org-live-selection' rule.

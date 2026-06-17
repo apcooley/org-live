@@ -486,6 +486,40 @@ selected window's previous buffer on exit."
     (org-live--inject-selection-markers nil)
     (should (string= (buffer-string) "untouched"))))
 
+(ert-deftest org-live-test-inject-selection-markers-skips-heading-stars ()
+  "Markers landing on a heading's leading stars advance past them.
+Without this guard, inserting at column 0 of a heading line breaks
+the heading because the line no longer begins with `*'."
+  (with-temp-buffer
+    (insert "* Heading One\nbody.\n")
+    (let ((org-mode-hook nil)) (org-mode))
+    ;; Range covers the entire heading line including the asterisk.
+    ;; Without the fix, the opening @@html:<span>@@ at position 1 makes
+    ;; the line no longer start with '*' and ox-html parses it as a
+    ;; paragraph.  With the fix, both endpoints are advanced past `* '
+    ;; so the heading marker is preserved.
+    (org-live--inject-selection-markers (cons 1 14))
+    (let ((s (buffer-string)))
+      ;; The line still starts with "* " — heading parser will accept it.
+      (should (string-match-p "\\`\\* @@html:<span" s))
+      ;; The closing marker is somewhere in/after the heading text.
+      (should (string-match-p "@@html:</span>@@" s)))))
+
+(ert-deftest org-live-test-export-with-heading-selection-preserves-h2 ()
+  "Selecting a heading line (including stars) still renders as <h2>."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "* Heading One\nBody.\n* Heading Two\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      (let ((html (org-live--export-to-string nil (cons 1 14))))
+        ;; Heading One should still render as <h2> with the highlight span.
+        (should (string-match-p
+                 "<h2[^>]*>.*<span class=\"org-live-selection\">Heading One</span>"
+                 html))
+        ;; Heading Two should be unaffected (no highlight class on it).
+        (should (string-match-p "Heading Two</h2>" html))))))
+
 (ert-deftest org-live-test-selection-color-user-override ()
   "User-set `org-live-selection-background' takes precedence."
   (let ((org-live-selection-background "#deadbeef"))
