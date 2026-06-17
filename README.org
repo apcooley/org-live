@@ -134,6 +134,59 @@ section you're in, not the exact line. Files with no headings get no
 follow behaviour (the anchor lookup returns nil and the envelope is
 omitted).
 
+** Selection highlighting
+
+When =org-live-keystroke-preview= is active and the buffer has an
+active region or Evil visual selection, the rendered HTML highlights
+the corresponding text with a subtle translucent background.
+
+#+begin_src elisp
+(setq org-live-highlight-selection t)         ; default; nil to disable
+(setq org-live-selection-background nil)      ; nil = theme/CSS fallback
+#+end_src
+
+How it works: the selection range is detected via =use-region-p=
+(vanilla =transient-mark-mode=) or =evil-visual-beginning='/=end=
+(Evil visual state). The selected character range is wrapped in
+=@@html:<span class="org-live-selection">@@...@@html:</span>@@= in a
+temp copy of the buffer before export. A small CSS rule in the
+exported HTML head paints the span with a translucent background.
+
+Color resolution, highest precedence first:
+
+1. =org-live-selection-background= when set to a CSS color string.
+2. The active theme's =:selection-color= plist key, when registered.
+3. Fallback =color-mix(in srgb, currentColor 15%, transparent)= which
+   produces a translucent shade of the rendered theme's text color
+   automatically — works on light, dark, or custom-styled output.
+
+Triggering: snappy, via =post-command-hook=. Selection changes push
+on the next command. Cursor and selection state are cached
+buffer-local so commands that don't change either are no-ops.
+
+Caveats:
+- Selections fully inside =#+BEGIN_SRC=, =#+BEGIN_EXAMPLE=,
+  =#+BEGIN_VERSE=, or =#+BEGIN_COMMENT= blocks are skipped — those
+  contexts render =@@html:...@@= as literal text. Selections that
+  span into such a block from outside still wrap.
+- Cross-element selections (paragraph → heading, list → table) are
+  wrapped anyway. HTML5's overlapping-inline-tag rules apply; the
+  rendered output is correct but may look slightly odd visually.
+- Visual-block selections (=C-v= in evil) degrade to a single
+  character range from corner to corner. Rectangular highlighting
+  is not expressible inline in HTML.
+- Independent of viewport follow: disable =org-live-follow-window=
+  to keep highlighting without auto-scroll, or vice versa.
+
+To match Emacs's region face exactly:
+
+#+begin_src elisp
+(setq org-live-selection-background
+      (face-attribute 'region :background))
+#+end_src
+
+This is a one-shot capture; re-evaluate after changing themes.
+
 * Public API
 
 ** Functions
@@ -155,14 +208,16 @@ omitted).
 
 ** Variables
 
-| Symbol                            | Type           | Purpose                                  |
-|-----------------------------------+----------------+------------------------------------------|
-| =org-live-default-theme=          | =defcustom=    | Default theme (workspace-wide)           |
-| =org-live-meta-refresh-interval=  | =defcustom=    | Seconds between browser auto-reloads     |
-| =org-live-follow-window=          | =defcustom=    | Enable viewport follow in keystroke preview |
-| =org-live-follow-idle-delay=      | =defcustom=    | Idle seconds before viewport-follow push |
-| =org-live-current-theme=          | =defvar-local= | Active theme for this buffer             |
-| =org-live-theme-change-hook=      | hook           | Run on cycle, args: (new-theme-symbol)   |
+| Symbol                              | Type           | Purpose                                       |
+|-------------------------------------+----------------+-----------------------------------------------|
+| =org-live-default-theme=            | =defcustom=    | Default theme (workspace-wide)                |
+| =org-live-meta-refresh-interval=    | =defcustom=    | Seconds between browser auto-reloads          |
+| =org-live-follow-window=            | =defcustom=    | Enable viewport follow in keystroke preview   |
+| =org-live-follow-idle-delay=        | =defcustom=    | Idle seconds before viewport-follow push      |
+| =org-live-highlight-selection=      | =defcustom=    | Enable selection highlighting in preview      |
+| =org-live-selection-background=     | =defcustom=    | Override CSS background for selection highlight |
+| =org-live-current-theme=            | =defvar-local= | Active theme for this buffer                  |
+| =org-live-theme-change-hook=        | hook           | Run on cycle, args: (new-theme-symbol)        |
 
 * Writing a theme
 
@@ -184,6 +239,7 @@ Plist keys:
 - =:default= (boolean) — Use Org's built-in stylesheet/scripts. Mutually exclusive with =:head-string=.
 - =:description= (string, optional) — Human-readable description.
 - =:export-options= (plist, optional) — Override =org-export-as= options for this theme. Merged shallowly over =:with-toc t :html-self-link-headlines nil=.
+- =:selection-color= (CSS color string, optional) — Background color for the =.org-live-selection= highlight rule. Used when the user has not set =org-live-selection-background=. If unset, the package falls back to =color-mix(in srgb, currentColor 15%, transparent)= which adapts to the theme's text color automatically.
 
 To make your theme the default after registration:
 
@@ -203,7 +259,7 @@ order behind):
 ** Build
 
 #+begin_src sh
-make test    # ERT test suite (35 tests)
+make test    # ERT test suite (50 tests)
 make lint    # package-lint + byte-compile-error-on-warn + checkdoc
 make compile # byte-compile with warnings-as-errors
 make clean   # remove .eldev cache

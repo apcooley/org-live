@@ -400,6 +400,173 @@ selected window's previous buffer on exit."
     (should (null (org-live--cursor-heading-position)))))
 
 
+;;; --- Selection highlighting ----------------------------------------------
+
+(ert-deftest org-live-test-active-selection-no-region ()
+  "`org-live--active-selection' returns nil with no active region."
+  (with-temp-buffer
+    (insert "Some text here.")
+    (let ((org-mode-hook nil)) (org-mode))
+    (should (null (org-live--active-selection)))))
+
+(ert-deftest org-live-test-active-selection-vanilla-region ()
+  "`org-live--active-selection' returns (BEG . END) for a vanilla region."
+  (with-temp-buffer
+    (insert "Hello world.")
+    (let ((org-mode-hook nil)) (org-mode))
+    ;; transient-mark-mode + active mark is the standard vanilla setup
+    ;; that `use-region-p' checks for.
+    (transient-mark-mode 1)
+    (goto-char 1)
+    (push-mark (point) t t)
+    (goto-char 6)
+    (activate-mark)
+    (let ((sel (org-live--active-selection)))
+      (should (consp sel))
+      (should (= (car sel) 1))
+      (should (= (cdr sel) 6)))))
+
+(ert-deftest org-live-test-active-selection-empty-range-nil ()
+  "Empty selection (mark = point) returns nil."
+  (with-temp-buffer
+    (insert "Hello.")
+    (let ((org-mode-hook nil)) (org-mode))
+    (transient-mark-mode 1)
+    (goto-char 3)
+    (push-mark (point) t t)
+    (activate-mark)
+    ;; Mark and point at same position.
+    (should (null (org-live--active-selection)))))
+
+(ert-deftest org-live-test-active-selection-skips-code-block ()
+  "Selection fully inside a #+BEGIN_SRC block returns nil."
+  (with-temp-buffer
+    (insert "Before.\n#+BEGIN_SRC emacs-lisp\n(message \"hi\")\n#+END_SRC\nAfter.\n")
+    (let ((org-mode-hook nil)) (org-mode))
+    (transient-mark-mode 1)
+    ;; Place region inside the source block content.
+    (goto-char (point-min))
+    (search-forward "(message")
+    (let ((src-beg (match-beginning 0)))
+      (push-mark src-beg t t)
+      (search-forward "\"hi\"")
+      (activate-mark)
+      ;; Both endpoints are inside the src-block body.
+      (should (null (org-live--active-selection))))))
+
+(ert-deftest org-live-test-active-selection-spanning-into-block ()
+  "Selection that spans from outside into a code block is allowed."
+  (with-temp-buffer
+    (insert "Before text.\n#+BEGIN_SRC emacs-lisp\n(message \"hi\")\n#+END_SRC\n")
+    (let ((org-mode-hook nil)) (org-mode))
+    (transient-mark-mode 1)
+    (goto-char (point-min))
+    (push-mark (point) t t)
+    (search-forward "(message")
+    (activate-mark)
+    ;; Beginning is in prose, end is in src-block: not skipped.
+    (let ((sel (org-live--active-selection)))
+      (should (consp sel)))))
+
+(ert-deftest org-live-test-inject-selection-markers ()
+  "Markers wrap the selected range correctly."
+  (with-temp-buffer
+    (insert "Hello world.")
+    ;; Wrap "world" (positions 7..12).
+    (org-live--inject-selection-markers (cons 7 12))
+    (let ((s (buffer-string)))
+      (should (string-match-p
+               "^Hello @@html:<span class=\"org-live-selection\">@@world@@html:</span>@@\\.$"
+               s)))))
+
+(ert-deftest org-live-test-inject-selection-markers-nil-noop ()
+  "Nil RANGE is a no-op."
+  (with-temp-buffer
+    (insert "untouched")
+    (org-live--inject-selection-markers nil)
+    (should (string= (buffer-string) "untouched"))))
+
+(ert-deftest org-live-test-selection-color-user-override ()
+  "User-set `org-live-selection-background' takes precedence."
+  (let ((org-live-selection-background "#deadbeef"))
+    (should (string= (org-live--selection-color) "#deadbeef"))))
+
+(ert-deftest org-live-test-selection-color-theme-fallback ()
+  "Theme `:selection-color' is used when user has not overridden."
+  ;; Register a temporary theme with a selection-color, run with it active,
+  ;; then unregister.
+  (let ((org-live-selection-background nil))
+    (unwind-protect
+        (progn
+          (org-live-register-theme 'org-live-test-sel
+                                   :head-string ""
+                                   :selection-color "rebeccapurple")
+          (with-temp-buffer
+            (let ((org-mode-hook nil)) (org-mode))
+            (setq-local org-live-current-theme 'org-live-test-sel)
+            (should (string= (org-live--selection-color) "rebeccapurple"))))
+      (org-live-unregister-theme 'org-live-test-sel))))
+
+(ert-deftest org-live-test-selection-color-css-fallback ()
+  "Falls back to color-mix(currentColor) when neither user nor theme specifies."
+  (let ((org-live-selection-background nil))
+    (with-temp-buffer
+      (let ((org-mode-hook nil)) (org-mode))
+      ;; Active theme is whatever default is registered; built-ins don't
+      ;; declare :selection-color, so fallback applies.
+      (let ((c (org-live--selection-color)))
+        (should (string-match-p "color-mix" c))
+        (should (string-match-p "currentColor" c))))))
+
+(ert-deftest org-live-test-style-block-contains-rule ()
+  "`org-live--style-block' returns a <style> element with the selection rule."
+  (let ((s (org-live--style-block)))
+    (should (string-match-p "<style>" s))
+    (should (string-match-p "\\.org-live-selection" s))
+    (should (string-match-p "background:" s))
+    (should (string-match-p "</style>" s))))
+
+(ert-deftest org-live-test-export-with-selection-injects-class ()
+  "Exporting with a SELECTION arg produces HTML containing the highlight class."
+  (let ((org-live-highlight-selection t))
+    (org-live-tests--with-fixture-buffer
+     'plain
+     (lambda ()
+       ;; Find a word in actual paragraph prose, past the title/property
+       ;; keywords (which don't render export snippets).  The fixture has
+       ;; "fixture exercises" early in body prose.
+       (goto-char (point-min))
+       (when (search-forward "fixture exercises" nil t)
+         (let* ((beg (match-beginning 0))
+                (end (match-end 0))
+                (html (org-live--export-to-string nil (cons beg end))))
+           (should (string-match-p "class=\"org-live-selection\"" html))))))))
+
+(ert-deftest org-live-test-export-omits-selection-class-when-disabled ()
+  "When `org-live-highlight-selection' is nil, no markers are injected."
+  (let ((org-live-highlight-selection nil))
+    (org-live-tests--with-fixture-buffer
+     'plain
+     (lambda ()
+       (let ((html (org-live--export-to-string nil (cons 1 10))))
+         (should-not (string-match-p "class=\"org-live-selection\"" html)))))))
+
+(ert-deftest org-live-test-export-includes-style-when-highlight-on ()
+  "Exporting with highlight on injects the .org-live-selection CSS rule."
+  (let ((org-live-highlight-selection t))
+    (let ((html (org-live-tests--export-to-string 'plain)))
+      (should (string-match-p "\\.org-live-selection" html))
+      (should (string-match-p "background:" html)))))
+
+(ert-deftest org-live-test-export-omits-style-when-highlight-off ()
+  "Exporting with highlight off does not inject the CSS rule."
+  (let ((org-live-highlight-selection nil)
+        ;; Also disable follow-window so head-extra is empty for a clean assert.
+        (org-live-follow-window nil))
+    (let ((html (org-live-tests--export-to-string 'plain)))
+      (should-not (string-match-p "\\.org-live-selection" html)))))
+
+
 (provide 'org-live-tests)
 
 ;;; org-live-tests.el ends here

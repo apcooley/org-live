@@ -63,6 +63,11 @@
 (declare-function httpd-start "simple-httpd" ())
 (defvar impatient-mode)
 (defvar httpd-port)
+;; Evil compatibility: optional dependency, accessed only when present.
+(defvar evil-mode)
+(defvar evil-state)
+(defvar evil-visual-beginning)
+(defvar evil-visual-end)
 
 
 ;;; --- Customization -------------------------------------------------------
@@ -161,6 +166,59 @@ does not generate work."
             "`org-live-follow-idle-delay' must be a positive number, got: %S"
             val))
          (set-default sym val)))
+
+(defcustom org-live-highlight-selection t
+  "If non-nil, highlight the active region or visual selection in the preview.
+When enabled, the keystroke preview wraps the selected character
+range in `<span class=\"org-live-selection\">' so the rendered
+HTML in the browser shows a translucent background over the
+selected text.  Detects both vanilla `transient-mark-mode'
+regions and Evil visual-state selections (char, line, block).
+
+Independent of `org-live-follow-window'.  Disabling viewport
+follow does not disable selection highlight, so users who only
+want highlighting (no auto-scroll) can have that.
+
+Selections fully inside `src-block', `example-block',
+`verse-block', or `comment-block' contexts are skipped — those
+contexts render `@@html:...@@' export snippets as literal text,
+which would corrupt the rendered code.  Cross-element selections
+\(e.g. starting in a paragraph, ending in a heading) are wrapped
+anyway; the resulting HTML uses HTML5's overlapping-inline-tag
+rules and renders correctly in modern browsers, though the visual
+result may look slightly odd.
+
+Visual-block selections highlight the bounding character range,
+not the rectangle, because rectangular HTML highlighting is not
+expressible inline.  This is a deliberate degradation."
+  :type 'boolean
+  :group 'org-live)
+
+(defcustom org-live-selection-background nil
+  "Override the highlight CSS background color for the selection span.
+When non-nil, must be a CSS color string (e.g. \"#ffe066\",
+\"rgba(255, 230, 100, 0.4)\", or \"yellow\") used as the
+`background' value of the `.org-live-selection' rule.
+
+Resolution order, highest precedence first:
+
+  1. This variable, when non-nil.
+  2. The active org-live theme's `:selection-color' plist key,
+     when registered.
+  3. CSS fallback `color-mix(in srgb, currentColor 15%%, transparent)',
+     which produces a translucent shade of the theme's text color.
+     The fallback is theme-agnostic and works on light, dark, or
+     custom-styled rendered output.
+
+To match Emacs's region face exactly, set this to the value of
+\(face-attribute \\='region :background) evaluated in your active
+theme.  This is a one-shot capture; if you change Emacs themes,
+re-evaluate.  ponytail: a future `\\='auto' value could read the
+face dynamically on every export; not implemented because users
+who want this can override manually with the same one-liner."
+  :type '(choice (const :tag "Theme/CSS fallback" nil)
+                 (string :tag "CSS color"))
+  :group 'org-live)
 
 
 ;;; --- Theme registry ------------------------------------------------------
@@ -355,6 +413,16 @@ hook can no-op when nothing has changed.  Reset to nil when the
 preview is toggled off so the first push after re-enabling always
 fires.")
 
+(defvar-local org-live--last-selection nil
+  "Cache of the last selection range pushed to clients.
+Either nil (no active selection at last push) or a cons cell
+\(BEG . END) of buffer positions.  Used by `org-live--maybe-push'
+to gate re-exports — when the current selection equals this
+value, no work happens.
+
+Cleared to nil when the preview is toggled off so the first push
+after re-enabling always fires.")
+
 (defun org-live--effective-theme ()
   "Return the effective theme symbol for the current buffer.
 
@@ -460,6 +528,143 @@ when there is no displayed window or no heading."
       (beginning-of-line)
       (insert (format "#+HTML: <span id=\"%s\"></span>\n"
                       org-live--cursor-anchor-id)))))
+
+(defconst org-live--selection-class "org-live-selection"
+  "CSS class applied to the selection-highlight `<span>' in the rendered HTML.
+Theme authors may target this class via `:head-string' or
+external stylesheets to customize highlight appearance beyond the
+default `background' override controlled by
+`org-live-selection-background'.")
+
+(defconst org-live--no-html-blocks
+  '(src-block example-block verse-block comment-block)
+  "Org element types where `@@html:...@@' export snippets render as literal text.
+Selections fully inside one of these contexts are skipped — the
+markers would corrupt the rendered code/example/verse content
+rather than producing a highlight.")
+
+(defun org-live--in-no-html-block-p (position)
+  "Non-nil when POSITION is inside an Org element that ignore HTML snippets.
+Element types treated as no-html: see `org-live--no-html-blocks'.
+Uses `org-element-context' which is fast and does not require a
+full document parse."
+  (let ((el (save-excursion (goto-char position) (org-element-context))))
+    (and el (memq (org-element-type el) org-live--no-html-blocks))))
+
+(defun org-live--active-selection (&optional buffer)
+  "Return the active selection range in BUFFER as (BEG . END), or nil.
+BUFFER defaults to the current buffer.
+
+Detects:
+- Vanilla `transient-mark-mode' regions via `use-region-p'.
+- Evil visual-state selections via `evil-visual-beginning' and
+  `evil-visual-end' when the buffer is in `visual' state.
+
+Returns nil when:
+- No selection is active.
+- Selection is empty (BEG == END).
+- Both endpoints are inside the same `src-block', `example-block',
+  `verse-block', or `comment-block', because `@@html:...@@'
+  snippets render as literal text in those contexts.
+
+Endpoints are clamped to the buffer's `point-min'/`point-max' to
+defend against `marker-position' oddities at buffer edges.
+
+Visual-block selections degrade to a character range from corner
+to corner — the rectangular highlight is not expressible inline
+in HTML.  This is documented as a deliberate degradation."
+  (with-current-buffer (or buffer (current-buffer))
+    (let ((range
+           (cond
+            ;; Evil visual state takes precedence: when active, vanilla
+            ;; transient-mark-mode is also typically reporting a region,
+            ;; so check evil first to get the visual-line/block-aware
+            ;; bounds rather than character-only.
+            ((and (bound-and-true-p evil-mode)
+                  (eq (and (boundp 'evil-state) evil-state) 'visual)
+                  (boundp 'evil-visual-beginning)
+                  (boundp 'evil-visual-end)
+                  evil-visual-beginning
+                  evil-visual-end)
+             (cons (marker-position evil-visual-beginning)
+                   (marker-position evil-visual-end)))
+            ((use-region-p)
+             (cons (region-beginning) (region-end))))))
+      (when range
+        (let* ((beg (max (point-min) (min (point-max) (car range))))
+               (end (max (point-min) (min (point-max) (cdr range))))
+               (lo (min beg end))
+               (hi (max beg end)))
+          (cond
+           ((= lo hi) nil)
+           ;; Skip if the entire selection sits in a no-html context.
+           ;; A selection that spans into and out of such a block is
+           ;; allowed; the markers will land on the boundary characters
+           ;; which do export.  This is "best-effort, no broken output."
+           ((and (org-live--in-no-html-block-p lo)
+                 (org-live--in-no-html-block-p hi))
+            nil)
+           (t (cons lo hi))))))))
+
+(defun org-live--inject-selection-markers (range)
+  "Wrap the buffer text in RANGE with HTML selection-highlight markers.
+RANGE is a cons (BEG . END) of buffer positions in the *current*
+buffer.  No-op when RANGE is nil.
+
+Inserts the closing marker first to keep BEG's offset stable
+during the second insertion.  Both markers use Org's
+`@@html:...@@' export snippet syntax so they survive ox-html
+unchanged regardless of surrounding org context (paragraph, list,
+heading, table cell)."
+  (when range
+    (let ((beg (car range))
+          (end (cdr range)))
+      (save-excursion
+        (goto-char end)
+        (insert "@@html:</span>@@")
+        (goto-char beg)
+        (insert (format "@@html:<span class=\"%s\">@@"
+                        org-live--selection-class))))))
+
+(defun org-live--selection-color ()
+  "Return the CSS color string for `.org-live-selection' rule.
+Resolution, highest precedence first:
+
+  1. `org-live-selection-background', when non-nil.
+  2. The active org-live theme's `:selection-color' plist key,
+     when registered.
+  3. The CSS function string
+     `color-mix(in srgb, currentColor 15%, transparent)' which
+     produces a translucent shade of the rendered theme's text
+     color.  Theme-agnostic and works on light, dark, or
+     custom-styled output."
+  (or org-live-selection-background
+      (let ((theme (org-live--effective-theme)))
+        (org-live-theme-property theme :selection-color))
+      "color-mix(in srgb, currentColor 15%, transparent)"))
+
+(defun org-live--style-block ()
+  "Return a `<style>' element string for the selection-highlight CSS rule.
+Used by `org-live--with-theme' to inject theme-aware highlight
+CSS into the exported HTML's head, alongside the JS shim.
+
+The rule sets only `background' (driven by
+`org-live--selection-color') plus a small set of layout-friendly
+defaults (`border-radius', `padding', `box-decoration-break').
+The latter ensures multi-line highlights render with rounded
+corners at every line break, not just at the start and end."
+  (format
+   "<style>
+.%s {
+  background: %s;
+  border-radius: 2px;
+  padding: 0 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+</style>"
+   org-live--selection-class
+   (org-live--selection-color)))
 
 (defun org-live--top-visible-percent (&optional buffer)
   "Return the percent (0..100, integer) of `window-start' in BUFFER.
@@ -590,6 +795,10 @@ BODY's scope.
 When `org-live-follow-window' is non-nil, the viewport-follow
 script is appended to `org-html-head-extra' so the rendered
 preview can scroll to mirror the source buffer's `window-start'.
+
+When `org-live-highlight-selection' is non-nil, a `<style>' block
+defining the `.org-live-selection' rule is also appended.
+
 The append preserves any user customization of
 `org-html-head-extra' and any additions made by theme packages —
 they compose."
@@ -599,11 +808,11 @@ they compose."
         (extra (make-symbol "extra")))
     `(let* ((,sym ,theme)
             (,use-default (org-live-theme-uses-default-style-p ,sym))
-            (,extra (if org-live-follow-window
-                        (concat (or org-html-head-extra "")
-                                "\n"
-                                org-live--follow-script)
-                      org-html-head-extra))
+            (,extra (concat (or org-html-head-extra "")
+                            (when org-live-follow-window
+                              (concat "\n" org-live--follow-script))
+                            (when org-live-highlight-selection
+                              (concat "\n" (org-live--style-block)))))
             (org-html-head-include-default-style ,use-default)
             (org-html-head-include-scripts ,use-default)
             (org-html-head (if ,use-default
@@ -654,7 +863,7 @@ not present at all."
         (replace-regexp-in-string "</body>" "</div>\n</body>" open t t))
     html))
 
-(defun org-live--export-to-string (&optional cursor-position)
+(defun org-live--export-to-string (&optional cursor-position selection)
   "Export the current Org buffer to an HTML string.
 Respects the buffer-local `org-live-current-theme' and merges any
 `:export-options' plist from the active theme on top of
@@ -667,12 +876,23 @@ CURSOR-POSITION, and the exported body is wrapped in a
 `data-org-live-anchor=\"...\"' envelope so the viewport-follow
 script can call `scrollIntoView' on the marker.
 
-CURSOR-POSITION is a buffer position in the *current* buffer (the
-one being exported), not the user's source buffer — the caller
-must transfer the position when running export from a temp
-buffer.  When `org-live-follow-window' is nil or CURSOR-POSITION
-is nil, no anchor is injected and no envelope is emitted; the
-shim becomes a no-op.
+If SELECTION is non-nil and `org-live-highlight-selection' is
+non-nil, SELECTION is a cons (BEG . END) of buffer positions in
+the *current* buffer; the contained text is wrapped in
+`@@html:<span class=\"org-live-selection\">@@...@@html:</span>@@'
+markers before export so the rendered HTML highlights the
+selection.
+
+CURSOR-POSITION and SELECTION are buffer positions in the
+*current* buffer (the one being exported), not the user's source
+buffer — the caller must transfer positions when running export
+from a temp buffer.  Both default to nil; either can be nil
+independently.
+
+Selection markers are inserted before cursor-anchor injection so
+that the cursor anchor's added line does not shift the selection
+endpoints.  Within the selection injection itself, the closing
+marker is inserted before the opening one for the same reason.
 
 `org-mode-hook' is suppressed during export because Org's
 exporter activates `org-mode' in a temp copy of the buffer, and
@@ -685,6 +905,11 @@ of entries) trip an Emacs 30 menu bug:
                                          theme-options))
          (org-mode-hook nil)
          (org-export-show-temporary-export-buffer nil))
+    ;; Inject selection markers first so cursor-anchor's added newline
+    ;; does not shift the selection range.  Selection markers are
+    ;; inline (no new lines), so they don't shift anything else.
+    (when (and selection org-live-highlight-selection)
+      (org-live--inject-selection-markers selection))
     (when (and cursor-position org-live-follow-window)
       (org-live--inject-cursor-anchor cursor-position))
     (let ((raw (org-live--with-theme theme
@@ -812,8 +1037,13 @@ edits.
 
 When `org-live-follow-window' is non-nil, the buffer position of
 the heading at or above `window-start' (computed from the
-*source* BUFFER) is passed to `org-live--export-to-string'.  The
-position is reused verbatim in the temp buffer because
+*source* BUFFER) is passed to `org-live--export-to-string'.
+
+When `org-live-highlight-selection' is non-nil and BUFFER has an
+active region or visual selection, the selection range (computed
+from the *source* BUFFER) is passed too.
+
+Both positions are reused verbatim in the temp buffer because
 `buffer-substring-no-properties' on a buffer-wide range copies
 all content with offsets preserved — position N in the source
 maps to position N in the temp buffer.
@@ -832,29 +1062,46 @@ issue, profile this function first."
         (theme (with-current-buffer buffer
                  (org-live--effective-theme)))
         (cursor-pos (and org-live-follow-window
-                         (org-live--cursor-heading-position buffer))))
+                         (org-live--cursor-heading-position buffer)))
+        (selection (and org-live-highlight-selection
+                        (org-live--active-selection buffer))))
     (princ
      (with-temp-buffer
        (insert src)
        (let ((org-mode-hook nil))
          (org-mode))
        (setq-local org-live-current-theme theme)
-       (org-live--export-to-string cursor-pos))
+       (org-live--export-to-string cursor-pos selection))
      (current-buffer))))
 
 (defun org-live--maybe-push-viewport (&rest _)
-  "Push a fresh render to `impatient-mode' clients if `window-start' moved.
-No-op when `impatient-mode' is off in the current buffer, when
-`org-live-follow-window' is nil, when the buffer is not displayed
-in any window, or when the current top visible line equals
-`org-live--follow-last-top-line'.
+  "Push a fresh render to `impatient-mode' clients if state has changed.
+No-op when `impatient-mode' is off in the current buffer, or when
+neither the top visible line nor the active selection has changed
+since the last push.
 
-Used as the body of the viewport-follow idle timer and as a
-`window-scroll-functions' hook.  Accepts and discards arbitrary
-arguments so it can serve both call sites — `window-scroll-functions'
-passes `(window start-pos)' which we ignore and re-derive from
-the buffer's window instead, since the hook may fire for a
-window whose buffer differs from `current-buffer' transiently.
+Tracks two pieces of state:
+
+  - `org-live--follow-last-top-line': line of `window-start' in the
+    buffer's window.  Triggers a push when the user scrolls or
+    moves point such that the viewport advances.
+  - `org-live--last-selection': cons of (BEG . END) of the active
+    region or evil visual range, or nil when there is no
+    selection.  Triggers a push when the user starts, extends, or
+    drops a selection.
+
+A push fires when *either* piece of state has changed.  Sitting
+still on the same line with the same (or no) selection is a
+no-op, even when the function is invoked many times per second
+from `post-command-hook'.
+
+Used as the body of the viewport-follow idle timer, the
+`window-scroll-functions' hook, and `org-live--post-command-hook'.
+Accepts and discards arbitrary arguments so it can serve all
+call sites — `window-scroll-functions' passes `(window start-pos)'
+which we ignore and re-derive from the buffer's window instead,
+since the hook may fire for a window whose buffer differs from
+`current-buffer' transiently.
 
 Uses `get-buffer-window' with the t frame argument so a buffer
 displayed on a different frame still gets tracked.  When the
@@ -868,19 +1115,38 @@ coupling caveat as `org-live-cycle-theme'.  If renamed upstream,
 viewport-follow silently degrades and the user will notice
 because the preview stops scrolling.  Acceptable failure mode."
   (when (and (bound-and-true-p impatient-mode)
-             org-live-follow-window
              (fboundp 'imp--on-change))
     (let* ((win (get-buffer-window (current-buffer) t))
-           (top (and win (line-number-at-pos (window-start win)))))
-      (when (and top (not (eq top org-live--follow-last-top-line)))
-        (setq org-live--follow-last-top-line top)
+           (top (and win (line-number-at-pos (window-start win))))
+           (sel (and org-live-highlight-selection
+                     (org-live--active-selection)))
+           (top-changed (and top
+                             org-live-follow-window
+                             (not (eq top org-live--follow-last-top-line))))
+           (sel-changed (and org-live-highlight-selection
+                             (not (equal sel org-live--last-selection)))))
+      (when (or top-changed sel-changed)
+        (when top-changed (setq org-live--follow-last-top-line top))
+        (when sel-changed (setq org-live--last-selection sel))
         (condition-case _ (imp--on-change (point-min) (point-max) 0)
           (error nil))))))
 
+(defun org-live--post-command-hook ()
+  "`post-command-hook' wrapper around `org-live--maybe-push-viewport'.
+Provides snappy selection updates: every command (cursor move,
+visual-state change, region activation/deactivation) triggers an
+immediate push attempt.  The push itself is gated on actual state
+change inside `org-live--maybe-push-viewport', so commands that
+don't move the viewport or selection are essentially free.
+
+Wrapped in `condition-case' so a failure here cannot wedge
+post-command processing in the source buffer."
+  (condition-case _ (org-live--maybe-push-viewport)
+    (error nil)))
+
 (defun org-live--install-follow-hooks ()
-  "Install the viewport-follow idle timer and scroll hook in this buffer."
-  (when (and org-live-follow-window
-             (null org-live--follow-idle-timer))
+  "Install the viewport-follow idle timer, scroll hook, and post-command hook."
+  (when (null org-live--follow-idle-timer)
     (let ((buf (current-buffer)))
       (setq org-live--follow-idle-timer
             (run-with-idle-timer
@@ -890,16 +1156,21 @@ because the preview stops scrolling.  Acceptable failure mode."
                  (with-current-buffer buf
                    (org-live--maybe-push-viewport))))))))
   (add-hook 'window-scroll-functions
-            #'org-live--maybe-push-viewport nil t))
+            #'org-live--maybe-push-viewport nil t)
+  (add-hook 'post-command-hook
+            #'org-live--post-command-hook nil t))
 
 (defun org-live--remove-follow-hooks ()
-  "Remove the viewport-follow idle timer and scroll hook from this buffer."
+  "Remove the viewport-follow idle timer, scroll hook, and post-command hook."
   (when (timerp org-live--follow-idle-timer)
     (cancel-timer org-live--follow-idle-timer))
   (setq org-live--follow-idle-timer nil
-        org-live--follow-last-top-line nil)
+        org-live--follow-last-top-line nil
+        org-live--last-selection nil)
   (remove-hook 'window-scroll-functions
-               #'org-live--maybe-push-viewport t))
+               #'org-live--maybe-push-viewport t)
+  (remove-hook 'post-command-hook
+               #'org-live--post-command-hook t))
 
 ;;;###autoload
 (defun org-live-keystroke-preview ()
