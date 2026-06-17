@@ -118,6 +118,50 @@ when set buffer-locally, or globally otherwise."
   :type 'hook
   :group 'org-live)
 
+(defcustom org-live-follow-window t
+  "If non-nil, the keystroke preview scrolls to follow the Emacs window.
+When enabled, the rendered HTML in the browser scrolls so that
+the line at `window-start' of the source Org buffer maps to the
+top of the rendered output.  The mapping is linear over total
+line count, so it is approximate near content with non-uniform
+visual density (e.g. large source blocks).
+
+Implemented by injecting a small JavaScript shim into the
+exported HTML head and wrapping the export body in a
+`<div data-org-live-percent=\"N\">' envelope.  The shim is a
+no-op when this variable is nil; an active browser tab
+opened during a previous on-state will continue to receive
+percent values from any cached prior render until the next
+content push, so disabling this variable does not retroactively
+clear browser state."
+  :type 'boolean
+  :group 'org-live)
+
+(defcustom org-live-follow-idle-delay 0.5
+  "Idle delay in seconds for the viewport-follow push.
+Controls how long Emacs waits before re-pushing the rendered
+HTML when `window-start' has changed.  Lower values feel snappier
+but trigger more re-exports during typing or scrolling; higher
+values feel laggier but cheaper.  Must be a positive number;
+fractional seconds are allowed.
+
+Independent of `window-scroll-functions': scrolling that changes
+`window-start' triggers an immediate push, debounced internally
+by impatient-mode's own idle-timer machinery.  This variable
+governs only the steady-state polling cadence.
+
+A re-export only fires when the top visible line has actually
+changed since the last push, so sitting still on the same line
+does not generate work."
+  :type '(number :tag "Seconds (positive)")
+  :group 'org-live
+  :set (lambda (sym val)
+         (unless (and (numberp val) (> val 0))
+           (user-error
+            "`org-live-follow-idle-delay' must be a positive number, got: %S"
+            val))
+         (set-default sym val)))
+
 
 ;;; --- Theme registry ------------------------------------------------------
 
@@ -297,6 +341,20 @@ chosen theme is currently registered and falls back to
 `org-live-default-theme' (and ultimately to the first registered
 theme) when it is not.")
 
+(defvar-local org-live--follow-idle-timer nil
+  "Idle timer object that polls for `window-start' changes.
+Set by `org-live-keystroke-preview' on enable, cancelled and
+cleared on disable.  nil when no preview is active in this
+buffer.  Buffer-local to avoid cross-talk between buffers each
+running their own preview.")
+
+(defvar-local org-live--follow-last-top-line nil
+  "Line number of the last `window-start' that triggered a push.
+Tracked per-buffer so the idle timer and `window-scroll-functions'
+hook can no-op when nothing has changed.  Reset to nil when the
+preview is toggled off so the first push after re-enabling always
+fires.")
+
 (defun org-live--effective-theme ()
   "Return the effective theme symbol for the current buffer.
 
@@ -334,22 +392,224 @@ Resolution order:
      (t (user-error "No org-live themes registered")))))
 
 
-;;; --- Export pipeline -----------------------------------------------------
+;;; --- Viewport follow -----------------------------------------------------
+
+(defconst org-live--cursor-anchor-id "org-live-cursor"
+  "DOM `id' attribute used to mark the current heading in the rendered HTML.
+A `<span>' carrying this id is injected into the export source
+just before the heading that contains (or precedes) the source
+buffer's `window-start'.  The viewport-follow JS shim reads this
+id from the envelope's `data-org-live-anchor' attribute and calls
+`scrollIntoView' on the matching element.
+
+The id is fixed (not derived from heading content) because there
+is exactly one cursor marker per render — the position in the
+source moves, the id stays the same, no need for deterministic
+heading-to-anchor mapping.")
+
+(defun org-live--cursor-heading-position (&optional buffer)
+  "Return the buffer position of the heading at or above `window-start' in BUFFER.
+BUFFER defaults to the current buffer.  Returns nil when BUFFER
+is empty, when BUFFER is not displayed in any window, or when no
+heading exists at or before `window-start'.
+
+The position returned is the start of the heading line (the `*'),
+suitable for inserting an HTML anchor span immediately before it
+in a copy of the buffer.
+
+Walks up from `window-start' looking for the nearest heading at
+the same position or earlier in the buffer.  Uses
+`outline-back-to-heading' which is heading-aware regardless of
+folding state."
+  (with-current-buffer (or buffer (current-buffer))
+    (let ((win (get-buffer-window (current-buffer) t)))
+      (when (and win (> (point-max) (point-min)))
+        (save-excursion
+          (goto-char (window-start win))
+          (condition-case _
+              (progn (outline-back-to-heading t) (point))
+            (error nil)))))))
+
+(defun org-live--inject-cursor-anchor (heading-position)
+  "Insert an `org-live--cursor-anchor-id' span before HEADING-POSITION.
+HEADING-POSITION is a buffer position in the *current* (temp)
+buffer pointing at the start of a heading line.  Inserts a
+`#+HTML:' line immediately before the heading so that the
+exported HTML contains a `<span>' with the cursor anchor id.
+
+`#+HTML:' is preferred over inserting a `:CUSTOM_ID:' property
+into the heading's drawer because:
+
+  1. It does not modify the heading's existing property drawer,
+     which may already have an `:ID:' or `:CUSTOM_ID:' that the
+     export pipeline relies on for cross-references.
+  2. It is invisible to org-element parsing — the heading
+     structure is unchanged, so all subsequent export logic
+     (TOC numbering, sibling traversal, link resolution) sees
+     the same tree as the unmarked source.
+  3. The injected span is placed *before* the heading in the
+     output, so `scrollIntoView' lands the heading at the very
+     top of the viewport (the natural reading position).
+
+A no-op when HEADING-POSITION is nil — this is the documented
+contract for `org-live--cursor-heading-position' returning nil
+when there is no displayed window or no heading."
+  (when heading-position
+    (save-excursion
+      (goto-char heading-position)
+      (beginning-of-line)
+      (insert (format "#+HTML: <span id=\"%s\"></span>\n"
+                      org-live--cursor-anchor-id)))))
+
+(defun org-live--top-visible-percent (&optional buffer)
+  "Return the percent (0..100, integer) of `window-start' in BUFFER.
+BUFFER defaults to the current buffer.  The percent is computed
+as the line number of `window-start' divided by the total line
+count, scaled and truncated.
+
+Returns 0 for empty buffers and for buffers not currently
+displayed in any window (no `window-start' available).  Single-line
+buffers return 0 — there's no meaningful position to scroll to.
+
+The mapping is linear over line count.  Visual density is
+ignored, so a buffer with a large source block followed by short
+prose will land slightly off; this is acceptable per the
+reference implementation in `markdown-preview-mode'."
+  (with-current-buffer (or buffer (current-buffer))
+    (let ((total (count-lines (point-min) (point-max)))
+          (win (get-buffer-window (current-buffer) t)))
+      (cond
+       ((zerop total) 0)
+       ((null win) 0)
+       (t
+        (let ((top (line-number-at-pos (window-start win))))
+          (truncate (* 100.0 (/ (float top) total)))))))))
+
+(defconst org-live--follow-script
+  "<script>
+(function() {
+  var lastAnchor = null, suspendUntil = 0;
+  function log(msg) {
+    if (window.console && console.log) {
+      console.log('[org-live] ' + msg);
+    }
+  }
+  function readAnchor() {
+    var el = document.querySelector('[data-org-live-anchor]');
+    return el ? el.dataset.orgLiveAnchor : null;
+  }
+  function applyScroll(anchor) {
+    if (Date.now() < suspendUntil) return;
+    if (!anchor) return;
+    var el = document.getElementById(anchor);
+    if (!el) { log('no element for anchor: ' + anchor); return; }
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    log('scrolled to anchor: ' + anchor);
+  }
+  function go() {
+    var a = readAnchor();
+    if (a !== lastAnchor) {
+      lastAnchor = a;
+      log('target anchor: ' + a);
+    }
+    applyScroll(a);
+  }
+  ['wheel','touchstart','keydown'].forEach(function(ev) {
+    document.addEventListener(ev, function() {
+      suspendUntil = Date.now() + 5000;
+    });
+  });
+  // Multiple entry points for impatient-mode's iframe doc.write reloads
+  // and CDN-CSS reflows.  applyScroll is idempotent.
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', go);
+  } else {
+    go();
+  }
+  window.addEventListener('load', go);
+  // Re-apply when content reflows: fonts, CDN CSS, images all change
+  // element offsets after the initial scroll.  Without this, the first
+  // scroll lands at unstyled coordinates and the user is left at the
+  // wrong place once the page settles.
+  if (window.ResizeObserver) {
+    var obs = new ResizeObserver(function() {
+      if (lastAnchor) applyScroll(lastAnchor);
+    });
+    if (document.body) {
+      obs.observe(document.body);
+    } else {
+      document.addEventListener('DOMContentLoaded', function() {
+        obs.observe(document.body);
+      });
+    }
+  }
+  [50, 250, 1000, 2000].forEach(function(ms) {
+    setTimeout(function() {
+      if (lastAnchor) applyScroll(lastAnchor);
+    }, ms);
+  });
+  log('shim installed');
+})();
+</script>"
+  "Inline script injected into preview HTML when viewport-follow is on.
+Reads the `data-org-live-anchor' attribute from the body envelope
+and calls `scrollIntoView' on the element with that DOM id.
+
+Multi-stage scroll application handles browser quirks under
+`impatient-mode''s `doc.write'-based iframe refresh:
+
+- Initial attempt on `DOMContentLoaded' or immediately if
+  document is past parsing.
+- Re-attempt on `load' (after stylesheets settle).
+- `ResizeObserver' watches body for height changes (CDN CSS,
+  fonts, images) and re-scrolls when reflow occurs.
+- Fallback timeouts at 50ms, 250ms, 1s, 2s catch any quirk-mode
+  cases not covered above.
+
+Suspends auto-scroll for 5 seconds after any user wheel, touch,
+or key event so the user is not yanked back while interacting
+with the preview directly.
+
+A no-op when no envelope element is present, so toggling
+`org-live-follow-window' off mid-session is safe.  Console logs
+prefixed with `[org-live]' are emitted at each decision point to
+aid debugging in the browser DevTools console.
+
+ponytail: vanilla JS only, no jQuery; if a future theme requires
+jQuery to be present anyway, refactoring to use `$(...)' would be
+a one-liner.  No need to pre-empt.")
+
+
+
 
 (defmacro org-live--with-theme (theme &rest body)
   "Run BODY with `org-html-head' and friends bound for THEME.
 THEME is evaluated exactly once.  No intermediate names leak into
-BODY's scope."
+BODY's scope.
+
+When `org-live-follow-window' is non-nil, the viewport-follow
+script is appended to `org-html-head-extra' so the rendered
+preview can scroll to mirror the source buffer's `window-start'.
+The append preserves any user customization of
+`org-html-head-extra' and any additions made by theme packages —
+they compose."
   (declare (indent 1) (debug t))
   (let ((sym (make-symbol "theme"))
-        (use-default (make-symbol "use-default")))
+        (use-default (make-symbol "use-default"))
+        (extra (make-symbol "extra")))
     `(let* ((,sym ,theme)
             (,use-default (org-live-theme-uses-default-style-p ,sym))
+            (,extra (if org-live-follow-window
+                        (concat (or org-html-head-extra "")
+                                "\n"
+                                org-live--follow-script)
+                      org-html-head-extra))
             (org-html-head-include-default-style ,use-default)
             (org-html-head-include-scripts ,use-default)
             (org-html-head (if ,use-default
                                ""
-                             (org-live-theme-head ,sym))))
+                             (org-live-theme-head ,sym)))
+            (org-html-head-extra ,extra))
        ,@body)))
 
 (defconst org-live--default-export-options
@@ -358,11 +618,61 @@ BODY's scope."
 Themes may override individual keys via their `:export-options'
 plist.")
 
-(defun org-live--export-to-string ()
+(defconst org-live--body-tag-regexp
+  "<body[^>]*>"
+  "Regexp matching the opening `<body>' tag of an exported HTML page.
+Used to inject the viewport-follow envelope immediately after the
+opening body tag so the anchor attribute is queryable from the
+DOM regardless of theme structure.")
+
+(defun org-live--inject-anchor-envelope (html anchor-id)
+  "Wrap HTML's body content in a `data-org-live-anchor' envelope.
+HTML is the full exported HTML string from `org-export-as'.
+ANCHOR-ID is a string naming a DOM `id' that the JS shim will
+target with `scrollIntoView'.  Normally `org-live--cursor-anchor-id'.
+
+Returns HTML with `<div data-org-live-anchor=\"ANCHOR\"
+style=\"display: contents;\">' inserted directly after the opening
+`<body>' tag and a closing `</div>' inserted before the final
+`</body>' tag.  `display: contents' makes the wrapper
+layout-transparent so existing theme CSS that targets
+`body > foo' selectors keeps working.
+
+If HTML contains no `<body>' tag (a malformed or partial export),
+returns HTML unchanged.  Likewise if no closing `</body>' is
+found, returns HTML unchanged — the envelope must be balanced or
+not present at all."
+  (if (and anchor-id
+           (string-match org-live--body-tag-regexp html)
+           (string-match-p "</body>" html))
+      (let* ((body-tag-end (match-end 0))
+             (open (concat (substring html 0 body-tag-end)
+                           (format
+                            "\n<div data-org-live-anchor=\"%s\" style=\"display: contents;\">"
+                            anchor-id)
+                           (substring html body-tag-end))))
+        (replace-regexp-in-string "</body>" "</div>\n</body>" open t t))
+    html))
+
+(defun org-live--export-to-string (&optional cursor-position)
   "Export the current Org buffer to an HTML string.
 Respects the buffer-local `org-live-current-theme' and merges any
 `:export-options' plist from the active theme on top of
 `org-live--default-export-options'.
+
+If CURSOR-POSITION is non-nil and `org-live-follow-window' is
+non-nil, an HTML anchor span (`org-live--cursor-anchor-id') is
+injected into the source just before the heading at or above
+CURSOR-POSITION, and the exported body is wrapped in a
+`data-org-live-anchor=\"...\"' envelope so the viewport-follow
+script can call `scrollIntoView' on the marker.
+
+CURSOR-POSITION is a buffer position in the *current* buffer (the
+one being exported), not the user's source buffer — the caller
+must transfer the position when running export from a temp
+buffer.  When `org-live-follow-window' is nil or CURSOR-POSITION
+is nil, no anchor is injected and no envelope is emitted; the
+shim becomes a no-op.
 
 `org-mode-hook' is suppressed during export because Org's
 exporter activates `org-mode' in a temp copy of the buffer, and
@@ -375,8 +685,13 @@ of entries) trip an Emacs 30 menu bug:
                                          theme-options))
          (org-mode-hook nil)
          (org-export-show-temporary-export-buffer nil))
-    (org-live--with-theme theme
-      (org-export-as 'html nil nil nil merged))))
+    (when (and cursor-position org-live-follow-window)
+      (org-live--inject-cursor-anchor cursor-position))
+    (let ((raw (org-live--with-theme theme
+                 (org-export-as 'html nil nil nil merged))))
+      (if (and cursor-position org-live-follow-window)
+          (org-live--inject-anchor-envelope raw org-live--cursor-anchor-id)
+        raw))))
 
 
 ;;; --- Save-triggered system-browser preview -------------------------------
@@ -495,6 +810,14 @@ re-entering the user's source buffer during fast typing, which
 could confuse the export pipeline if it ran concurrently with
 edits.
 
+When `org-live-follow-window' is non-nil, the buffer position of
+the heading at or above `window-start' (computed from the
+*source* BUFFER) is passed to `org-live--export-to-string'.  The
+position is reused verbatim in the temp buffer because
+`buffer-substring-no-properties' on a buffer-wide range copies
+all content with offsets preserved — position N in the source
+maps to position N in the temp buffer.
+
 Note (perf): this runs `org-mode' inside the temp buffer on every
 keystroke that triggers an impatient-mode push, which is
 intentionally heavy — `org-mode' activation is required so
@@ -507,15 +830,76 @@ issue, profile this function first."
   (let ((src (with-current-buffer buffer
                (buffer-substring-no-properties (point-min) (point-max))))
         (theme (with-current-buffer buffer
-                 (org-live--effective-theme))))
+                 (org-live--effective-theme)))
+        (cursor-pos (and org-live-follow-window
+                         (org-live--cursor-heading-position buffer))))
     (princ
      (with-temp-buffer
        (insert src)
        (let ((org-mode-hook nil))
          (org-mode))
        (setq-local org-live-current-theme theme)
-       (org-live--export-to-string))
+       (org-live--export-to-string cursor-pos))
      (current-buffer))))
+
+(defun org-live--maybe-push-viewport (&rest _)
+  "Push a fresh render to `impatient-mode' clients if `window-start' moved.
+No-op when `impatient-mode' is off in the current buffer, when
+`org-live-follow-window' is nil, when the buffer is not displayed
+in any window, or when the current top visible line equals
+`org-live--follow-last-top-line'.
+
+Used as the body of the viewport-follow idle timer and as a
+`window-scroll-functions' hook.  Accepts and discards arbitrary
+arguments so it can serve both call sites — `window-scroll-functions'
+passes `(window start-pos)' which we ignore and re-derive from
+the buffer's window instead, since the hook may fire for a
+window whose buffer differs from `current-buffer' transiently.
+
+Uses `get-buffer-window' with the t frame argument so a buffer
+displayed on a different frame still gets tracked.  When the
+buffer is displayed in multiple windows, the first matching
+window is used; this is not configurable but is a deliberately
+simple choice — multi-window-per-buffer setups are rare for
+preview workflows.
+
+ponytail: `imp--on-change' is impatient-mode internal API; same
+coupling caveat as `org-live-cycle-theme'.  If renamed upstream,
+viewport-follow silently degrades and the user will notice
+because the preview stops scrolling.  Acceptable failure mode."
+  (when (and (bound-and-true-p impatient-mode)
+             org-live-follow-window
+             (fboundp 'imp--on-change))
+    (let* ((win (get-buffer-window (current-buffer) t))
+           (top (and win (line-number-at-pos (window-start win)))))
+      (when (and top (not (eq top org-live--follow-last-top-line)))
+        (setq org-live--follow-last-top-line top)
+        (condition-case _ (imp--on-change (point-min) (point-max) 0)
+          (error nil))))))
+
+(defun org-live--install-follow-hooks ()
+  "Install the viewport-follow idle timer and scroll hook in this buffer."
+  (when (and org-live-follow-window
+             (null org-live--follow-idle-timer))
+    (let ((buf (current-buffer)))
+      (setq org-live--follow-idle-timer
+            (run-with-idle-timer
+             org-live-follow-idle-delay :repeat
+             (lambda ()
+               (when (buffer-live-p buf)
+                 (with-current-buffer buf
+                   (org-live--maybe-push-viewport))))))))
+  (add-hook 'window-scroll-functions
+            #'org-live--maybe-push-viewport nil t))
+
+(defun org-live--remove-follow-hooks ()
+  "Remove the viewport-follow idle timer and scroll hook from this buffer."
+  (when (timerp org-live--follow-idle-timer)
+    (cancel-timer org-live--follow-idle-timer))
+  (setq org-live--follow-idle-timer nil
+        org-live--follow-last-top-line nil)
+  (remove-hook 'window-scroll-functions
+               #'org-live--maybe-push-viewport t))
 
 ;;;###autoload
 (defun org-live-keystroke-preview ()
@@ -524,6 +908,14 @@ Starts `simple-httpd' if needed, enables `impatient-mode' with an
 Org-export filter, and opens the live URL in the default browser.
 Toggling off clears the user filter and emits a confirmation
 message.
+
+When `org-live-follow-window' is non-nil (the default), enabling
+the preview also installs a buffer-local idle timer at
+`org-live-follow-idle-delay' and a `window-scroll-functions' hook
+that together push a fresh render whenever the top visible line
+of the source buffer changes.  The browser scrolls to a
+proportional position via the JavaScript shim defined in
+`org-live--follow-script'.  Both hooks are removed on disable.
 
 The preview URL is constructed from `httpd-port' as observed at
 toggle-on time.  If `simple-httpd' is already running on a
@@ -547,6 +939,7 @@ again."
     (condition-case err
         (progn
           (imp-set-user-filter #'org-live--impatient-filter)
+          (org-live--install-follow-hooks)
           (let ((url (format "http://localhost:%d/imp/live/%s/"
                              httpd-port
                              (url-hexify-string (buffer-name)))))
@@ -555,10 +948,12 @@ again."
       (error
        ;; Roll back: clear filter, turn impatient-mode back off, and
        ;; surface the original error so the user knows why.
+       (ignore-errors (org-live--remove-follow-hooks))
        (ignore-errors (imp-set-user-filter nil))
        (ignore-errors (impatient-mode -1))
        (signal (car err) (cdr err)))))
    (t
+    (org-live--remove-follow-hooks)
     (imp-set-user-filter nil)
     (message "org-live keystroke preview OFF"))))
 

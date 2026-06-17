@@ -93,6 +93,47 @@ browser auto-reloads every N seconds.
             (message "Cohere style: %s" new-theme)))
 #+end_src
 
+** Viewport follow (cursor following)
+
+When =org-live-keystroke-preview= is active, the rendered HTML in the
+browser scrolls to keep the heading at the top of your Emacs window
+visible at the top of the preview. As you scroll the source buffer
+across heading boundaries, the preview snaps to the new heading.
+
+How it works: on each push, the heading at or above =window-start= is
+located in a temp copy of the source buffer, an HTML anchor span is
+injected via =#+HTML:= immediately before that heading line, and the
+exported HTML body is wrapped in a =data-org-live-anchor= envelope. A
+small vanilla-JS shim in the page head reads the envelope and calls
+=scrollIntoView= on the marked element. The anchor span moves as your
+viewport moves; the DOM id stays fixed.
+
+#+begin_src elisp
+(setq org-live-follow-window t)        ; default; nil to disable
+(setq org-live-follow-idle-delay 0.5)  ; seconds, must be positive
+#+end_src
+
+Behavior:
+- Scrolling Emacs across a heading boundary triggers an immediate
+  re-export. The preview snaps to that heading.
+- Moving point /within/ the visible window without changing
+  =window-start= does NOT scroll the preview — viewport-follow tracks
+  what you're looking at, not where the cursor is.
+- Scrolling within a single heading's body keeps the preview locked
+  on that heading. Scroll past the next heading to advance the
+  preview.
+- If you scroll the browser yourself (mouse wheel, touch, or arrow
+  keys focused in the page), auto-scroll suspends for 5 seconds
+  before resuming so it doesn't fight you.
+- Disabling mid-session is safe: subsequent renders omit the envelope
+  and the JS shim becomes a no-op.
+
+Granularity is heading-coarse by design — no per-paragraph following.
+This matches typical editorial workflows where you care about which
+section you're in, not the exact line. Files with no headings get no
+follow behaviour (the anchor lookup returns nil and the envelope is
+omitted).
+
 * Public API
 
 ** Functions
@@ -118,6 +159,8 @@ browser auto-reloads every N seconds.
 |-----------------------------------+----------------+------------------------------------------|
 | =org-live-default-theme=          | =defcustom=    | Default theme (workspace-wide)           |
 | =org-live-meta-refresh-interval=  | =defcustom=    | Seconds between browser auto-reloads     |
+| =org-live-follow-window=          | =defcustom=    | Enable viewport follow in keystroke preview |
+| =org-live-follow-idle-delay=      | =defcustom=    | Idle seconds before viewport-follow push |
 | =org-live-current-theme=          | =defvar-local= | Active theme for this buffer             |
 | =org-live-theme-change-hook=      | hook           | Run on cycle, args: (new-theme-symbol)   |
 
@@ -160,7 +203,7 @@ order behind):
 ** Build
 
 #+begin_src sh
-make test    # ERT test suite (23 tests)
+make test    # ERT test suite (35 tests)
 make lint    # package-lint + byte-compile-error-on-warn + checkdoc
 make compile # byte-compile with warnings-as-errors
 make clean   # remove .eldev cache
@@ -188,8 +231,9 @@ M-x org-live-cycle-theme RET   ; iterate themes
   access. Custom themes can opt into local-file or CDN delivery as
   the author chooses.
 - =org-live-keystroke-preview= depends on impatient-mode's internal
-  =imp--on-change= function for forcing a re-render on theme cycle.
-  This is documented in the source as a deliberate coupling.
+  =imp--on-change= function for forcing a re-render on theme cycle
+  and on viewport-follow updates. This is documented in the source
+  as a deliberate coupling.
 
 * License
 

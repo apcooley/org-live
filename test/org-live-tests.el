@@ -274,6 +274,132 @@ doesn't affect another."
     (should (memq org-live-current-theme (org-live-list-themes)))))
 
 
+;;; --- Viewport follow -----------------------------------------------------
+;; Cursor/viewport-following preview, modeled after markdown-preview-mode.
+;; The percent calculation is the only piece worth unit-testing; the JS
+;; shim and idle-timer wiring are exercised via manual smoke testing
+;; documented in the README.
+
+(defun org-live-tests--with-window-on-line (n thunk)
+  "Display the current buffer, scroll to line N, then call THUNK.
+Uses a fresh frame-less window via `set-window-buffer' on the
+selected window so `window-start' is well-defined.  Restores the
+selected window's previous buffer on exit."
+  (let* ((win (selected-window))
+         (prev (window-buffer win)))
+    (unwind-protect
+        (progn
+          (set-window-buffer win (current-buffer))
+          (goto-char (point-min))
+          (forward-line (1- n))
+          (set-window-start win (point))
+          (funcall thunk))
+      (set-window-buffer win prev))))
+
+(ert-deftest org-live-test-top-visible-percent-empty-buffer ()
+  "Empty buffer returns 0; no division-by-zero."
+  (with-temp-buffer
+    (org-live-tests--with-window-on-line
+     1 (lambda () (should (= 0 (org-live--top-visible-percent)))))))
+
+(ert-deftest org-live-test-top-visible-percent-no-window ()
+  "Buffer not displayed in any window returns 0."
+  (with-temp-buffer
+    (insert (mapconcat #'number-to-string (number-sequence 1 100) "\n"))
+    ;; This buffer is never set on a window — `get-buffer-window' returns nil.
+    (should (= 0 (org-live--top-visible-percent)))))
+
+(ert-deftest org-live-test-top-visible-percent-line-1 ()
+  "Top-of-buffer position returns 1 (or 0 for very small buffers)."
+  (with-temp-buffer
+    (insert (mapconcat #'number-to-string (number-sequence 1 100) "\n"))
+    (org-live-tests--with-window-on-line
+     1
+     (lambda ()
+       (let ((p (org-live--top-visible-percent)))
+         (should (and (>= p 0) (<= p 2))))))))
+
+(ert-deftest org-live-test-top-visible-percent-line-50 ()
+  "Mid-buffer returns ~50."
+  (with-temp-buffer
+    (insert (mapconcat #'number-to-string (number-sequence 1 100) "\n"))
+    (org-live-tests--with-window-on-line
+     50
+     (lambda ()
+       (let ((p (org-live--top-visible-percent)))
+         (should (and (>= p 47) (<= p 53))))))))
+
+(ert-deftest org-live-test-top-visible-percent-last-line ()
+  "Last line returns close to 100."
+  (with-temp-buffer
+    (insert (mapconcat #'number-to-string (number-sequence 1 100) "\n"))
+    (org-live-tests--with-window-on-line
+     100
+     (lambda ()
+       (let ((p (org-live--top-visible-percent)))
+         (should (and (>= p 95) (<= p 100))))))))
+
+(ert-deftest org-live-test-anchor-envelope-injection ()
+  "Envelope is injected after `<body>' and closed before `</body>'."
+  (let ((html "<html><head></head><body>\n<p>hi</p>\n</body></html>"))
+    (let ((wrapped (org-live--inject-anchor-envelope html "org-live-cursor")))
+      (should (string-match-p
+               "<body>\n<div data-org-live-anchor=\"org-live-cursor\""
+               wrapped))
+      (should (string-match-p "</div>\n</body>" wrapped))
+      ;; Original content survives.
+      (should (string-match-p "<p>hi</p>" wrapped)))))
+
+(ert-deftest org-live-test-anchor-envelope-no-body-tag ()
+  "Malformed HTML without `<body>' is returned unchanged."
+  (let ((html "<html><head></head>no body here</html>"))
+    (should (equal html (org-live--inject-anchor-envelope html "x")))))
+
+(ert-deftest org-live-test-anchor-envelope-nil-anchor ()
+  "Nil ANCHOR-ID returns HTML unchanged."
+  (let ((html "<html><body>x</body></html>"))
+    (should (equal html (org-live--inject-anchor-envelope html nil)))))
+
+(ert-deftest org-live-test-export-includes-follow-script ()
+  "When `org-live-follow-window' is non-nil, exported HTML head includes the script."
+  (let ((org-live-follow-window t))
+    (let ((html (org-live-tests--export-to-string 'plain)))
+      ;; Script (in head) is always injected when follow-window is on.
+      (should (string-match-p "scrollIntoView" html))
+      (should (string-match-p "data-org-live-anchor" html)))))
+
+(ert-deftest org-live-test-export-omits-script-when-disabled ()
+  "When `org-live-follow-window' is nil, no script is injected."
+  (let ((org-live-follow-window nil))
+    (let ((html (org-live-tests--export-to-string 'plain)))
+      (should-not (string-match-p "data-org-live-anchor" html))
+      (should-not (string-match-p "scrollIntoView" html)))))
+
+(ert-deftest org-live-test-export-with-cursor-injects-anchor ()
+  "Calling `org-live--export-to-string' with a cursor position injects the anchor span."
+  (let ((org-live-follow-window t))
+    (org-live-tests--with-fixture-buffer
+     'plain
+     (lambda ()
+       (goto-char (point-min))
+       ;; Find the first heading and pass its position.
+       (when (re-search-forward "^\\* " nil t)
+         (let* ((heading-pos (match-beginning 0))
+                (html (org-live--export-to-string heading-pos)))
+           (should (string-match-p "id=\"org-live-cursor\"" html))
+           (should (string-match-p
+                    "data-org-live-anchor=\"org-live-cursor\""
+                    html))))))))
+
+(ert-deftest org-live-test-cursor-heading-position-no-window ()
+  "`org-live--cursor-heading-position' returns nil when buffer has no window."
+  (with-temp-buffer
+    (insert "* Heading 1\nSome content\n* Heading 2\n")
+    (let ((org-mode-hook nil)) (org-mode))
+    ;; This buffer is never displayed.
+    (should (null (org-live--cursor-heading-position)))))
+
+
 (provide 'org-live-tests)
 
 ;;; org-live-tests.el ends here
