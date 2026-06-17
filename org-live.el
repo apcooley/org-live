@@ -220,6 +220,35 @@ who want this can override manually with the same one-liner."
                  (string :tag "CSS color"))
   :group 'org-live)
 
+(defcustom org-live-selection-table-mode 'whole-cell-on-multi
+  "How table-cell selections render in the preview.
+
+- `whole-cell-on-multi' (default): single-cell selections highlight
+  the exact sub-range; multi-cell selections highlight each touched
+  cell's whole text content.
+- `sub-range': always highlight only the exact selected sub-range,
+  even across multiple cells.
+- `whole-cell': always highlight the whole cell text, even for
+  single-cell selections."
+  :type '(choice (const :tag "Whole cell on multi" whole-cell-on-multi)
+                 (const :tag "Sub-range" sub-range)
+                 (const :tag "Whole cell" whole-cell))
+  :group 'org-live)
+
+(defcustom org-live-selection-element-mode 'sub-range
+  "How non-table multi-element selections render in the preview.
+
+- `sub-range' (default): each touched element is wrapped only for
+  the part overlapping the selection.
+- `whole-element-on-multi': single-element selections highlight
+  the exact sub-range; multi-element selections highlight each
+  touched element's whole text content.
+- `whole-element': always highlight the whole element text."
+  :type '(choice (const :tag "Sub-range" sub-range)
+                 (const :tag "Whole element on multi" whole-element-on-multi)
+                 (const :tag "Whole element" whole-element))
+  :group 'org-live)
+
 
 ;;; --- Theme registry ------------------------------------------------------
 
@@ -423,6 +452,24 @@ value, no work happens.
 Cleared to nil when the preview is toggled off so the first push
 after re-enabling always fires.")
 
+(defvar-local org-live--parse-tree-cache nil
+  "Buffer-local cache of the most recent org-element parse tree.
+Either nil or a cons (TICK . TREE) where TICK is the value of
+`buffer-chars-modified-tick' at parse time and TREE is the
+result of `org-element-parse-buffer'.
+
+Read and refreshed by `org-live--selection-text-runs'.
+Invalidation is automatic: any buffer modification bumps
+`buffer-chars-modified-tick', so a tick mismatch on next entry
+forces a fresh parse without manual hook bookkeeping.
+
+The keystroke-preview hot path (`org-live--impatient-filter')
+computes runs in the *source* buffer, so the cache lives across
+calls on the same buffer at the same modification tick.  Repeated
+filter invocations on an unmodified source buffer reuse the parse
+tree; the temp buffer used for marker injection is throwaway and
+no longer parses.")
+
 (defun org-live--effective-theme ()
   "Return the effective theme symbol for the current buffer.
 
@@ -606,64 +653,255 @@ in HTML.  This is documented as a deliberate degradation."
             nil)
            (t (cons lo hi))))))))
 
-(defun org-live--past-heading-stars (position)
-  "Return POSITION advanced past any leading heading stars on its line.
-If POSITION sits on or before the leading `*' characters of an Org
-heading line (column 0 through the trailing space after the
-stars), returns the position immediately after `* ' (or `** ',
-`*** ', etc.) so that subsequent insertions at the returned
-position don't split the heading marker.
-
-When POSITION is not on a heading line, or is already past the
-heading marker on a heading line, returns POSITION unchanged.
-This is critical for `org-live--inject-selection-markers':
-inserting `@@html:<span>@@' at column 0 of a heading line breaks
-the heading because the line no longer begins with `*'.
-
-Uses `org-at-heading-p' which works correctly even on a line that
-starts with stars but has the cursor mid-stars."
-  (save-excursion
-    (goto-char position)
-    (if (save-excursion (beginning-of-line) (org-at-heading-p))
-        (let ((line-start (line-beginning-position))
-              (line-end (line-end-position)))
-          ;; Find the position right after the stars + space.
-          (goto-char line-start)
-          (when (looking-at "\\*+[ \t]+")
-            (let ((after-stars (match-end 0)))
-              ;; Only advance if POSITION is at or before the stars+space.
-              (if (< position after-stars)
-                  (min after-stars line-end)
-                position))))
-      position)))
-
-(defun org-live--inject-selection-markers (range)
-  "Wrap the buffer text in RANGE with HTML selection-highlight markers.
+(defun org-live--selection-text-runs (range)
+  "Return sorted, disjoint (BEG . END) sub-ranges to wrap for RANGE.
 RANGE is a cons (BEG . END) of buffer positions in the *current*
-buffer.  No-op when RANGE is nil.
+buffer.  Positions outside `point-min'/`point-max' are clamped to
+the buffer bounds before any work is done; callers therefore do
+not need to pre-validate, though `org-live--active-selection'
+already does.  Walks the org-element tree of the buffer and
+emits one run per leaf element that overlaps the selection, with
+the run's extent decided by `org-live-selection-table-mode'
+\(for cells in tables) or `org-live-selection-element-mode'
+\(for everything else).
 
-Endpoints that land on or within the leading stars of a heading
-line are advanced past the stars via
-`org-live--past-heading-stars'.  Without this guard, a marker
-inserted at column 0 of a heading line breaks the heading: the
-line no longer begins with `*' so `org-mode' parses it as a
-paragraph, and the entire section is lost from the rendered
-output.  After the guard, marker insertion never disturbs heading
-syntax — the highlight starts at the heading's text content,
-visually equivalent to the user's selection intent.
+Leaf elements considered:
+- `paragraph' (including those nested under `quote-block', list
+  `item', `section', etc.).  Trailing newlines are trimmed from
+  the paragraph's content range.
+- `headline': only the heading text (after the leading stars and
+  space, up to the end of the heading line) is wrapped.  The body
+  section is reached transitively through paragraph descendants.
+- `table-cell': cells in `standard' rows.  `rule' rows have no
+  cells and contribute nothing.
 
-If both endpoints collapse to the same position after adjustment
-\(e.g. selection was entirely within leading stars), the function
-becomes a no-op.
+Element types listed in `org-live--no-html-blocks' (`src-block',
+`example-block', `verse-block', `comment-block') are skipped:
+their bodies render as literal text in the export so injecting
+HTML markers would corrupt the rendered code/example/verse.
+`keyword' elements (e.g. standalone `#+CAPTION:' lines) and
+affiliated keywords on a parent paragraph are skipped because
+they do not contribute renderable text.
 
-Inserts the closing marker first to keep BEG's offset stable
-during the second insertion.  Both markers use Org's
-`@@html:...@@' export snippet syntax so they survive ox-html
-unchanged regardless of surrounding org context (paragraph, list,
-heading, table cell)."
-  (when range
-    (let* ((beg (org-live--past-heading-stars (car range)))
-           (end (org-live--past-heading-stars (cdr range))))
+Mode rules:
+- For `paragraph' / `headline': computed via
+  `org-live-selection-element-mode' across all touched non-table
+  leaves.
+- For `table-cell': computed via `org-live-selection-table-mode'
+  across all touched cells in the document.
+
+The org-element parse is cached buffer-locally in
+`org-live--parse-tree-cache' keyed on `buffer-chars-modified-tick',
+so repeat calls within the same edit generation reuse the tree.
+
+Returns nil if RANGE is nil, malformed, empty (after clamping),
+or if `org-element-parse-buffer' signals an error.  The
+parse-error fallback is silent on purpose: a render with no
+highlight is preferable to a broken export, and the JS shim for
+selection highlighting is not load-bearing.  ponytail: bubble up
+the error if silent failures become hard to diagnose."
+  (when (and (consp range)
+             (numberp (car range))
+             (numberp (cdr range)))
+    (let* ((raw-beg (car range))
+           (raw-end (cdr range))
+           (sel-beg (max (point-min) (min (point-max) raw-beg)))
+           (sel-end (max (point-min) (min (point-max) raw-end))))
+      (when (< sel-beg sel-end)
+        (let* ((tick (buffer-chars-modified-tick))
+               (cached org-live--parse-tree-cache)
+               (tree (cond
+                      ((and (consp cached) (eq (car cached) tick))
+                       (cdr cached))
+                      (t
+                       (let ((parsed
+                              (condition-case _ (org-element-parse-buffer)
+                                (error nil))))
+                         (when parsed
+                           (setq org-live--parse-tree-cache
+                                 (cons tick parsed)))
+                         parsed)))))
+          (when tree
+            (let* ((non-table-leaves
+                    (org-live--collect-leaves
+                     tree sel-beg sel-end '(headline paragraph)))
+                   (cell-leaves
+                    (org-live--collect-leaves
+                     tree sel-beg sel-end 'table-cell))
+                   (element-mode org-live-selection-element-mode)
+                   (table-mode org-live-selection-table-mode)
+                   (multi-element-p (> (length non-table-leaves) 1))
+                   (multi-cell-p (> (length cell-leaves) 1))
+                   (element-modes
+                    '((whole . whole-element)
+                      (whole-on-multi . whole-element-on-multi)))
+                   (cell-modes
+                    '((whole . whole-cell)
+                      (whole-on-multi . whole-cell-on-multi)))
+                   runs)
+              (dolist (leaf non-table-leaves)
+                (let ((run (org-live--apply-mode
+                            (car leaf) (cdr leaf) sel-beg sel-end
+                            element-mode multi-element-p element-modes)))
+                  (when run (push run runs))))
+              (dolist (leaf cell-leaves)
+                (let ((run (org-live--apply-mode
+                            (car leaf) (cdr leaf) sel-beg sel-end
+                            table-mode multi-cell-p cell-modes)))
+                  (when run (push run runs))))
+              (sort runs (lambda (a b) (< (car a) (car b)))))))))))
+
+(defun org-live--trim-trailing-newline (end)
+  "Return END moved back over a single trailing newline if present.
+END is a buffer position; if the character immediately before END
+is a newline, return (1- END), otherwise return END unchanged.
+Used to drop the trailing newline that org-element commonly
+includes in a paragraph's content range."
+  (if (and (> end 1) (eq (char-before end) ?\n))
+      (1- end)
+    end))
+
+(defun org-live--headline-text-range (el)
+  "Return the (BEG . END) text range for a headline EL.
+BEG is the buffer position immediately after the leading stars
+and the single trailing space — i.e. `:begin' + level + 1.  END
+is the end of the heading line, i.e. the position of the newline
+that terminates the heading.  Returns nil if the headline lacks a
+`:begin' position or the position cannot be resolved.
+
+The returned range is intentionally inclusive of any TODO
+keyword, priority cookie, and trailing `:tag:' markup on the
+heading line.  This is fine for ox-html: the exporter renders
+TODO/priority/tag tokens as inner spans inside the `<h1>'..`<h6>'
+heading element, so the wrap span produced from this range
+remains well-nested with all of them.  Visually the highlight
+covers the whole heading line including those tokens, which is
+the desired behavior — they are part of the heading text."
+  (let* ((begin (org-element-property :begin el))
+         (level (or (org-element-property :level el) 1)))
+    (when begin
+      (let ((text-begin (+ begin level 1)))
+        (save-excursion
+          (goto-char begin)
+          (let ((eol (line-end-position)))
+            (when (<= text-begin eol)
+              (cons text-begin eol))))))))
+
+(defun org-live--paragraph-content-range (el)
+  "Return the (BEG . END) content range for paragraph EL, or nil.
+Trims a single trailing newline from `:contents-end' so the wrap
+does not extend past the prose."
+  (let ((cb (org-element-property :contents-begin el))
+        (ce (org-element-property :contents-end el)))
+    (when (and cb ce (< cb ce))
+      (let ((ce-trim (org-live--trim-trailing-newline ce)))
+        (when (< cb ce-trim)
+          (cons cb ce-trim))))))
+
+(defun org-live--cell-content-range (el)
+  "Return the (BEG . END) content range for a table-cell EL, or nil."
+  (let ((cb (org-element-property :contents-begin el))
+        (ce (org-element-property :contents-end el)))
+    (when (and cb ce (< cb ce))
+      (cons cb ce))))
+
+(defun org-live--leaf-overlaps-p (cb ce sel-beg sel-end)
+  "Non-nil if leaf range (CB . CE) overlaps selection (SEL-BEG . SEL-END)."
+  (and (< sel-beg ce) (> sel-end cb)))
+
+(defun org-live--in-no-html-ancestor-p (el)
+  "Non-nil if EL or any ancestor is a no-html element type.
+See `org-live--no-html-blocks'."
+  (let ((cur el)
+        (hit nil))
+    (while (and cur (not hit))
+      (when (memq (org-element-type cur) org-live--no-html-blocks)
+        (setq hit t))
+      (setq cur (org-element-property :parent cur)))
+    hit))
+
+(defun org-live--collect-leaves (tree sel-beg sel-end types)
+  "Walk TREE and return leaf ranges of TYPES overlapping the selection.
+TYPES is a single org-element type symbol or a list of symbols
+suitable for `org-element-map'.  Each result is a (BEG . END)
+cons in document order; ranges that do not intersect SEL-BEG /
+SEL-END or that sit inside an `org-live--no-html-blocks'
+ancestor are omitted.
+
+The leaf range is computed by element type:
+- `headline' uses `org-live--headline-text-range'.
+- `paragraph' uses `org-live--paragraph-content-range'.
+- `table-cell' uses `org-live--cell-content-range'.
+
+Other types passed in TYPES are silently skipped (no range
+helper).  ponytail: full-tree walk; add early-exit (skip
+subtrees whose `:end' <= SEL-BEG or `:begin' >= SEL-END) when
+profiling shows it matters."
+  (let (acc)
+    (org-element-map tree types
+      (lambda (el)
+        (unless (org-live--in-no-html-ancestor-p el)
+          (let ((range
+                 (pcase (org-element-type el)
+                   ('headline   (org-live--headline-text-range el))
+                   ('paragraph  (org-live--paragraph-content-range el))
+                   ('table-cell (org-live--cell-content-range el)))))
+            (when (and range
+                       (org-live--leaf-overlaps-p
+                        (car range) (cdr range) sel-beg sel-end))
+              (push range acc))))))
+    (nreverse acc)))
+
+(defun org-live--apply-mode (cb ce sel-beg sel-end mode multi-p mode-map)
+  "Compute the run for a leaf at (CB . CE) under MODE.
+SEL-BEG and SEL-END are the selection bounds.  MULTI-P is non-nil
+when more than one leaf in MODE's universe overlaps the
+selection.  MODE-MAP is an alist mapping the abstract keys
+`whole' and `whole-on-multi' to the concrete mode symbols
+expected for the current leaf class (element vs table cell).
+Returns nil if the resulting run is empty.
+
+Signals a `error' if MODE is not `sub-range' and is not one of
+the values in MODE-MAP — catches typos in
+`org-live-selection-element-mode' or
+`org-live-selection-table-mode' at first export rather than
+producing silently-wrong highlights."
+  (let* ((whole-sym       (cdr (assq 'whole mode-map)))
+         (whole-multi-sym (cdr (assq 'whole-on-multi mode-map))))
+    (unless (or (eq mode 'sub-range)
+                (eq mode whole-sym)
+                (eq mode whole-multi-sym))
+      (error "Unknown org-live selection mode: %S" mode))
+    (let ((run (cond
+                ((eq mode whole-sym)
+                 (cons cb ce))
+                ((and (eq mode whole-multi-sym) multi-p)
+                 (cons cb ce))
+                (t
+                 (cons (max sel-beg cb) (min sel-end ce))))))
+      (when (< (car run) (cdr run))
+        run))))
+
+(defun org-live--inject-runs (runs)
+  "Insert HTML selection-highlight markers around each pre-computed sub-range.
+RUNS is a list of (BEG . END) sub-ranges, typically the return
+value of `org-live--selection-text-runs'.  Sorted ascending by
+BEG.  No-op when RUNS is nil.
+
+Iterates the runs in *reverse* document order so earlier runs'
+positions are not disturbed by later insertions.  For each run,
+the closing marker is inserted before the opening marker for the
+same reason — the close goes in first so the open's position
+remains stable.
+
+The wrapping HTML uses Org's `@@html:...@@' export snippet syntax
+so markers survive ox-html unchanged regardless of surrounding org
+context (paragraph, list, heading, table cell).
+
+Returns nil; effects are entirely on the current buffer."
+  (dolist (run (nreverse (copy-sequence runs)))
+    (let ((beg (car run))
+          (end (cdr run)))
       (when (< beg end)
         (save-excursion
           (goto-char end)
@@ -671,6 +909,19 @@ heading, table cell)."
           (goto-char beg)
           (insert (format "@@html:<span class=\"%s\">@@"
                           org-live--selection-class)))))))
+
+(defun org-live--inject-selection-markers (range)
+  "Wrap the buffer text in RANGE with HTML selection-highlight markers.
+RANGE is a cons (BEG . END) of buffer positions in the *current*
+buffer.  No-op when RANGE is nil.
+
+Computes one run per touched leaf element via
+`org-live--selection-text-runs', then injects the markers via
+`org-live--inject-runs'.  See those functions for details on run
+selection and marker placement.
+
+Returns nil; effects are entirely on the current buffer."
+  (org-live--inject-runs (org-live--selection-text-runs range)))
 
 (defun org-live--selection-color ()
   "Return the CSS color string for `.org-live-selection' rule.
@@ -909,7 +1160,7 @@ not present at all."
         (replace-regexp-in-string "</body>" "</div>\n</body>" open t t))
     html))
 
-(defun org-live--export-to-string (&optional cursor-position selection)
+(defun org-live--export-to-string (&optional cursor-position selection selection-runs)
   "Export the current Org buffer to an HTML string.
 Respects the buffer-local `org-live-current-theme' and merges any
 `:export-options' plist from the active theme on top of
@@ -922,18 +1173,30 @@ CURSOR-POSITION, and the exported body is wrapped in a
 `data-org-live-anchor=\"...\"' envelope so the viewport-follow
 script can call `scrollIntoView' on the marker.
 
-If SELECTION is non-nil and `org-live-highlight-selection' is
-non-nil, SELECTION is a cons (BEG . END) of buffer positions in
-the *current* buffer; the contained text is wrapped in
+If SELECTION-RUNS is non-nil and `org-live-highlight-selection'
+is non-nil, SELECTION-RUNS is a list of (BEG . END) sub-ranges
+\(typically pre-computed by `org-live--selection-text-runs' in
+the source buffer) that are injected directly via
+`org-live--inject-runs'.  This is the keystroke-preview hot path:
+parse-and-runs ran in the source buffer (where the parse cache
+lives) and the export runs in a temp buffer with the runs handed
+across as plain integer positions.
+
+Otherwise, if SELECTION is non-nil and
+`org-live-highlight-selection' is non-nil, SELECTION is a cons
+\(BEG . END) of buffer positions in the *current* buffer; runs
+are computed in the current buffer and the contained text is
+wrapped in
 `@@html:<span class=\"org-live-selection\">@@...@@html:</span>@@'
 markers before export so the rendered HTML highlights the
 selection.
 
-CURSOR-POSITION and SELECTION are buffer positions in the
-*current* buffer (the one being exported), not the user's source
-buffer — the caller must transfer positions when running export
-from a temp buffer.  Both default to nil; either can be nil
-independently.
+CURSOR-POSITION, SELECTION, and SELECTION-RUNS are buffer
+positions in the *current* buffer (the one being exported), not
+the user's source buffer — the caller must transfer positions
+when running export from a temp buffer.  All default to nil; any
+combination is permitted, but SELECTION-RUNS takes precedence
+over SELECTION.
 
 Selection markers are inserted before cursor-anchor injection so
 that the cursor anchor's added line does not shift the selection
@@ -954,8 +1217,10 @@ of entries) trip an Emacs 30 menu bug:
     ;; Inject selection markers first so cursor-anchor's added newline
     ;; does not shift the selection range.  Selection markers are
     ;; inline (no new lines), so they don't shift anything else.
-    (when (and selection org-live-highlight-selection)
-      (org-live--inject-selection-markers selection))
+    (when org-live-highlight-selection
+      (cond
+       (selection-runs (org-live--inject-runs selection-runs))
+       (selection (org-live--inject-selection-markers selection))))
     (when (and cursor-position org-live-follow-window)
       (org-live--inject-cursor-anchor cursor-position))
     (let ((raw (org-live--with-theme theme
@@ -1086,13 +1351,14 @@ the heading at or above `window-start' (computed from the
 *source* BUFFER) is passed to `org-live--export-to-string'.
 
 When `org-live-highlight-selection' is non-nil and BUFFER has an
-active region or visual selection, the selection range (computed
-from the *source* BUFFER) is passed too.
-
-Both positions are reused verbatim in the temp buffer because
-`buffer-substring-no-properties' on a buffer-wide range copies
-all content with offsets preserved — position N in the source
-maps to position N in the temp buffer.
+active region or visual selection, the selection runs are
+computed in the *source* BUFFER (so the org-element parse cache
+on `org-live--parse-tree-cache' is reused across calls on an
+unmodified buffer) and the resulting (BEG . END) sub-ranges are
+passed to the export.  Buffer positions are valid in the temp
+buffer because `buffer-substring-no-properties' on a buffer-wide
+range copies all content with offsets preserved — position N in
+the source maps to position N in the temp buffer.
 
 Note (perf): this runs `org-mode' inside the temp buffer on every
 keystroke that triggers an impatient-mode push, which is
@@ -1103,21 +1369,28 @@ in practice (sub-50ms on typical buffers), but enabling expensive
 modes via the global `change-major-mode-hook' or other indirect
 paths will still slow this down.  If preview latency becomes an
 issue, profile this function first."
-  (let ((src (with-current-buffer buffer
-               (buffer-substring-no-properties (point-min) (point-max))))
-        (theme (with-current-buffer buffer
-                 (org-live--effective-theme)))
-        (cursor-pos (and org-live-follow-window
-                         (org-live--cursor-heading-position buffer)))
-        (selection (and org-live-highlight-selection
-                        (org-live--active-selection buffer))))
+  (let (src theme cursor-pos runs)
+    (with-current-buffer buffer
+      (setq src (buffer-substring-no-properties (point-min) (point-max))
+            theme (org-live--effective-theme)
+            cursor-pos (and org-live-follow-window
+                            (org-live--cursor-heading-position buffer)))
+      ;; Compute runs in the source buffer so the parse-tree cache on
+      ;; `org-live--parse-tree-cache' (keyed on
+      ;; `buffer-chars-modified-tick') is reused across calls.  The
+      ;; resulting positions are valid in the temp buffer below because
+      ;; the temp buffer is a verbatim character-for-character copy.
+      (when org-live-highlight-selection
+        (let ((selection (org-live--active-selection buffer)))
+          (when selection
+            (setq runs (org-live--selection-text-runs selection))))))
     (princ
      (with-temp-buffer
        (insert src)
        (let ((org-mode-hook nil))
          (org-mode))
        (setq-local org-live-current-theme theme)
-       (org-live--export-to-string cursor-pos selection))
+       (org-live--export-to-string cursor-pos nil runs))
      (current-buffer))))
 
 (defun org-live--maybe-push-viewport (&rest _)

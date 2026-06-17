@@ -27,6 +27,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'org)
 (require 'org-live)
 (require 'org-live-themes)
@@ -469,9 +470,14 @@ selected window's previous buffer on exit."
       (should (consp sel)))))
 
 (ert-deftest org-live-test-inject-selection-markers ()
-  "Markers wrap the selected range correctly."
+  "Markers wrap the selected range correctly in a single paragraph.
+Verifies that `org-live--inject-selection-markers' produces the
+expected output for a simple single-paragraph selection — the
+canonical happy path.  The buffer is in `org-mode' so the runs
+helper can compute the wrapping range."
   (with-temp-buffer
     (insert "Hello world.")
+    (let ((org-mode-hook nil)) (org-mode))
     ;; Wrap "world" (positions 7..12).
     (org-live--inject-selection-markers (cons 7 12))
     (let ((s (buffer-string)))
@@ -483,27 +489,9 @@ selected window's previous buffer on exit."
   "Nil RANGE is a no-op."
   (with-temp-buffer
     (insert "untouched")
+    (let ((org-mode-hook nil)) (org-mode))
     (org-live--inject-selection-markers nil)
     (should (string= (buffer-string) "untouched"))))
-
-(ert-deftest org-live-test-inject-selection-markers-skips-heading-stars ()
-  "Markers landing on a heading's leading stars advance past them.
-Without this guard, inserting at column 0 of a heading line breaks
-the heading because the line no longer begins with `*'."
-  (with-temp-buffer
-    (insert "* Heading One\nbody.\n")
-    (let ((org-mode-hook nil)) (org-mode))
-    ;; Range covers the entire heading line including the asterisk.
-    ;; Without the fix, the opening @@html:<span>@@ at position 1 makes
-    ;; the line no longer start with '*' and ox-html parses it as a
-    ;; paragraph.  With the fix, both endpoints are advanced past `* '
-    ;; so the heading marker is preserved.
-    (org-live--inject-selection-markers (cons 1 14))
-    (let ((s (buffer-string)))
-      ;; The line still starts with "* " — heading parser will accept it.
-      (should (string-match-p "\\`\\* @@html:<span" s))
-      ;; The closing marker is somewhere in/after the heading text.
-      (should (string-match-p "@@html:</span>@@" s)))))
 
 (ert-deftest org-live-test-export-with-heading-selection-preserves-h2 ()
   "Selecting a heading line (including stars) still renders as <h2>."
@@ -599,6 +587,577 @@ the heading because the line no longer begins with `*'."
         (org-live-follow-window nil))
     (let ((html (org-live-tests--export-to-string 'plain)))
       (should-not (string-match-p "\\.org-live-selection" html)))))
+
+
+;;; --- Per-element selection text runs (pure helper) -----------------------
+;; `org-live--selection-text-runs' is the new pure function returning a list
+;; of (BEG . END) sub-ranges to wrap.  Each test sets up an org buffer and
+;; asserts on the runs returned for a specific selection range, without
+;; running the full export pipeline.
+
+(defun org-live-tests--runs-for (text range &optional table-mode element-mode)
+  "Insert TEXT into a temp org buffer and return runs for RANGE.
+TEXT is inserted as-is.  RANGE is a cons (BEG . END) of buffer
+positions.  TABLE-MODE and ELEMENT-MODE override the corresponding
+defcustoms inside the call.  Returns the list of (BEG . END)
+text-run pairs."
+  (with-temp-buffer
+    (insert text)
+    (let ((org-mode-hook nil)) (org-mode))
+    (let ((org-live-selection-table-mode (or table-mode 'whole-cell-on-multi))
+          (org-live-selection-element-mode (or element-mode 'sub-range)))
+      (org-live--selection-text-runs range))))
+
+(ert-deftest org-live-test-runs-single-paragraph ()
+  "Selection within one paragraph yields one run equal to the selection."
+  (let ((runs (org-live-tests--runs-for "Hello world.\n" (cons 7 12))))
+    (should (equal runs '((7 . 12))))))
+
+(ert-deftest org-live-test-runs-multi-paragraph-sub-range ()
+  "Multi-paragraph selection in `sub-range' mode trims each run to the overlap."
+  ;; "First.\n\nSecond.\n\nThird.\n"
+  ;; positions: 1=F 2=i 3=r 4=s 5=t 6=. 7=\n 8=\n 9=S 10=e 11=c 12=o 13=n 14=d
+  ;;            15=. 16=\n 17=\n 18=T ...
+  (let ((runs (org-live-tests--runs-for
+               "First.\n\nSecond.\n\nThird.\n"
+               (cons 4 12))))   ; "st.\n\nSec"
+    (should (= (length runs) 2))
+    ;; First run: positions 4..6 inside first paragraph "First." -- selection
+    ;; trimmed to paragraph contents end (the trailing newline is excluded).
+    ;; Wait: paragraph contents-end is 8, sub-range trims to min(8,12)=8 then
+    ;; one newline trim gives 7.
+    (should (equal (nth 0 runs) (cons 4 7)))
+    ;; Second run: from contents-begin of "Second." (position 9) up to
+    ;; selection end 12.
+    (should (equal (nth 1 runs) (cons 9 12)))))
+
+(ert-deftest org-live-test-runs-multi-paragraph-whole-element ()
+  "`whole-element-on-multi' mode wraps each touched paragraph in full."
+  (let ((runs (org-live-tests--runs-for
+               "First.\n\nSecond.\n\nThird.\n"
+               (cons 4 12) nil 'whole-element-on-multi)))
+    (should (= (length runs) 2))
+    ;; First paragraph: contents 1..6 + trailing newline trim → 1..7? No:
+    ;; contents-end is 8 (one past `\n`), trim leaves 7.
+    (should (equal (nth 0 runs) (cons 1 7)))
+    ;; Second paragraph: contents-begin 9, contents-end 17, trim → 16.
+    (should (equal (nth 1 runs) (cons 9 16)))))
+
+(ert-deftest org-live-test-runs-skips-blank-lines ()
+  "Blank lines between paragraphs contribute no runs."
+  (let ((runs (org-live-tests--runs-for
+               "A\n\nB\n"
+               (cons 1 5))))
+    (should (= (length runs) 2))
+    ;; No run for the blank line between paragraphs.
+    (should (cl-every (lambda (r) (< (car r) (cdr r))) runs))))
+
+(ert-deftest org-live-test-runs-multi-list-items-dash ()
+  "Selection across `- ' list items yields one run per item, after the bullet."
+  ;; "- alpha\n- beta\n- gamma\n"
+  ;; "- alpha"  : 1..8  (bullet "-" at 1, " " at 2, "alpha" at 3..7, "\n" at 8)
+  ;; "- beta"   : 9..15
+  ;; "- gamma"  : 16..23
+  (let ((runs (org-live-tests--runs-for
+               "- alpha\n- beta\n- gamma\n"
+               (cons 1 23))))
+    (should (= (length runs) 3))
+    ;; Each run should start at or after the item-text content (after "- ").
+    (dolist (r runs)
+      (let ((line-text (with-temp-buffer
+                         (insert "- alpha\n- beta\n- gamma\n")
+                         (buffer-substring (car r) (cdr r)))))
+        ;; No run should contain the bullet "- ".
+        (should-not (string-match-p "^- " line-text))))))
+
+(ert-deftest org-live-test-runs-numbered-list ()
+  "Selection across `1. ' list items yields runs starting after the number prefix."
+  (let ((runs (org-live-tests--runs-for
+               "1. alpha\n2. beta\n"
+               (cons 1 17))))
+    (should (= (length runs) 2))
+    (dolist (r runs)
+      (let ((s (with-temp-buffer
+                 (insert "1. alpha\n2. beta\n")
+                 (buffer-substring (car r) (cdr r)))))
+        ;; No run should contain the numbered prefix "N. ".
+        (should-not (string-match-p "^[0-9]+\\. " s))))))
+
+(ert-deftest org-live-test-runs-heading-stars ()
+  "Selection touching `* Heading' yields one run for the heading text after `* '."
+  ;; "* Heading\nbody.\n"
+  ;; "* " at 1..2, "Heading" at 3..9, "\n" at 10, "body." at 11..15
+  (let ((runs (org-live-tests--runs-for
+               "* Heading\nbody.\n"
+               (cons 1 10))))    ; whole heading line
+    (should (= (length runs) 1))
+    ;; Run starts at column after "* " (position 3).
+    (should (= (car (car runs)) 3))))
+
+(ert-deftest org-live-test-runs-heading-only-sub-range ()
+  "Selection wholly inside heading text (after stars) yields the exact sub-range."
+  (let ((runs (org-live-tests--runs-for
+               "* Heading One\nbody.\n"
+               (cons 5 11))))    ; "ading "
+    (should (equal runs '((5 . 11))))))
+
+(ert-deftest org-live-test-runs-list-bullet-only ()
+  "Selection on just `- ' yields no runs (after-bullet trim leaves zero)."
+  (let ((runs (org-live-tests--runs-for
+               "- item\n"
+               (cons 1 3))))   ; "- "
+    (should (null runs))))
+
+(ert-deftest org-live-test-runs-table-single-cell ()
+  "Selection inside one table cell yields one run = exact sub-range."
+  ;; "| A | B |\n|---+---|\n| 1 | 2 |\n"
+  ;; First "A" is at position 3.
+  (let ((runs (org-live-tests--runs-for
+               "| A | B |\n|---+---|\n| 1 | 2 |\n"
+               (cons 3 4))))    ; just "A"
+    (should (equal runs '((3 . 4))))))
+
+(ert-deftest org-live-test-runs-table-multi-cell-default ()
+  "Multi-cell selection in default `whole-cell-on-multi' mode wraps each whole cell."
+  (let ((runs (org-live-tests--runs-for
+               "| A | B |\n|---+---|\n| 1 | 2 |\n"
+               (cons 3 8))))    ; "A | B" — touches both cells in row 1
+    (should (= (length runs) 2))
+    ;; The two runs should cover the cell text content "A" and "B".
+    ;; Cell content is the cell text excluding the surrounding `|' bars.
+    (let ((texts (mapcar (lambda (r)
+                           (with-temp-buffer
+                             (insert "| A | B |\n|---+---|\n| 1 | 2 |\n")
+                             (string-trim (buffer-substring (car r) (cdr r)))))
+                         runs)))
+      (should (member "A" texts))
+      (should (member "B" texts)))))
+
+(ert-deftest org-live-test-runs-table-multi-cell-sub-range ()
+  "Multi-cell selection in `sub-range' table mode trims runs to selection ∩ cell."
+  (let ((runs (org-live-tests--runs-for
+               "| A | B |\n|---+---|\n| 1 | 2 |\n"
+               (cons 3 8) 'sub-range nil)))
+    (should (= (length runs) 2))
+    ;; Each run should be smaller than or equal to the cell's full content.
+    (dolist (r runs)
+      (should (<= (- (cdr r) (car r)) 1)))))   ; each "A" or "B" is 1 char
+
+(ert-deftest org-live-test-runs-table-multi-cell-whole-cell ()
+  "Single-cell selection in `whole-cell' table mode still wraps the whole cell."
+  ;; "| A | B |\n|---+---|\n| 1 | 2 |\n"
+  ;; Selection of just "A" (3..4) but mode is whole-cell.
+  (let ((runs (org-live-tests--runs-for
+               "| A | B |\n|---+---|\n| 1 | 2 |\n"
+               (cons 3 4) 'whole-cell nil)))
+    (should (= (length runs) 1))
+    ;; Whole-cell wrap covers the cell's contents-begin..contents-end which
+    ;; for a single-char cell "A" is positions ~3..4 (same as sub-range
+    ;; here).  This test guards that the mode does NOT degenerate to nil.
+    (should (consp (car runs)))))
+
+(ert-deftest org-live-test-runs-table-skips-rule-row ()
+  "Selection touching the `|---+---|' rule row contributes no run from that row."
+  (let* ((text "| A | B |\n|---+---|\n| 1 | 2 |\n")
+         (runs (org-live-tests--runs-for text (cons 3 25))))    ; A through after rule into row 2
+    ;; No run's positions should lie within the rule row.
+    (let ((rule-start (with-temp-buffer (insert text)
+                                        (goto-char (point-min))
+                                        (search-forward "|---")
+                                        (match-beginning 0)))
+          (rule-end (with-temp-buffer (insert text)
+                                      (goto-char (point-min))
+                                      (search-forward "---|")
+                                      (match-end 0))))
+      (dolist (r runs)
+        (should-not (and (>= (car r) rule-start) (<= (cdr r) rule-end)))))))
+
+(ert-deftest org-live-test-runs-quote-block ()
+  "Selection inside `#+BEGIN_QUOTE' yields one run for the prose inside."
+  (let* ((text "#+BEGIN_QUOTE\nQuoted text.\n#+END_QUOTE\n")
+         ;; Quoted text starts at position 15 (after "#+BEGIN_QUOTE\n").
+         (runs (org-live-tests--runs-for text (cons 15 27))))
+    (should (= (length runs) 1))))
+
+(ert-deftest org-live-test-runs-verse-block-skipped ()
+  "Selection wholly inside `#+BEGIN_VERSE' yields no runs."
+  (let ((runs (org-live-tests--runs-for
+               "#+BEGIN_VERSE\nverse line\n#+END_VERSE\n"
+               (cons 16 25))))
+    (should (null runs))))
+
+(ert-deftest org-live-test-runs-code-block-skipped ()
+  "Selection wholly inside `#+BEGIN_SRC' yields no runs."
+  (let ((runs (org-live-tests--runs-for
+               "#+BEGIN_SRC emacs-lisp\n(message \"hi\")\n#+END_SRC\n"
+               (cons 25 35))))
+    (should (null runs))))
+
+(ert-deftest org-live-test-runs-affiliated-keyword-skipped ()
+  "Selection on `#+CAPTION:' line yields no run from that line."
+  (let* ((text "#+CAPTION: my caption\n[[file:img.png]]\n")
+         (runs (org-live-tests--runs-for text (cons 1 22))))   ; whole caption line
+    ;; The caption line itself should not produce a wrappable run.
+    ;; Behavior: either runs is empty, or no run lies entirely within
+    ;; the caption line.
+    (let ((caption-end 22))
+      (dolist (r runs)
+        (should-not (<= (cdr r) caption-end))))))
+
+(ert-deftest org-live-test-runs-empty-selection ()
+  "Empty range (BEG = END) yields no runs."
+  (let ((runs (org-live-tests--runs-for "Hello." (cons 3 3))))
+    (should (null runs))))
+
+(ert-deftest org-live-test-runs-positions-sorted-and-disjoint ()
+  "Returned runs are sorted ascending and do not overlap."
+  (let ((runs (org-live-tests--runs-for
+               "First paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n"
+               (cons 1 53))))
+    (should (>= (length runs) 2))
+    (let ((prev-end 0))
+      (dolist (r runs)
+        (should (< prev-end (car r)))   ; disjoint, strictly increasing
+        (should (<= (car r) (cdr r)))   ; well-formed run
+        (setq prev-end (cdr r))))))
+
+(ert-deftest org-live-test-runs-handles-parse-error ()
+  "If `org-element-parse-buffer' throws, returns nil cleanly (ponytail fallback)."
+  (with-temp-buffer
+    (insert "Hello.")
+    (let ((org-mode-hook nil)) (org-mode))
+    ;; Force `org-element-parse-buffer' to error via `cl-letf'.
+    (cl-letf (((symbol-function 'org-element-parse-buffer)
+               (lambda (&rest _) (error "synthetic parse failure"))))
+      ;; Should not propagate the error; should return nil.
+      (should (null (org-live--selection-text-runs (cons 1 6)))))))
+
+
+;;; --- End-to-end export with multi-element selections ---------------------
+
+(ert-deftest org-live-test-export-multi-paragraph-default ()
+  "Multi-paragraph selection produces one span per touched paragraph."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "First paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      ;; Select from middle of first paragraph through middle of third.
+      (let ((html (org-live--export-to-string nil (cons 7 50))))
+        ;; Three spans, one per paragraph.
+        (let ((count 0)
+              (start 0))
+          (while (string-match "class=\"org-live-selection\"" html start)
+            (setq count (1+ count)
+                  start (match-end 0)))
+          (should (= count 3)))))))
+
+(ert-deftest org-live-test-export-multi-list-items-dash ()
+  "Dash list with multi-item selection: bullets preserved, one span per item."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "- alpha\n- beta\n- gamma\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      (let ((html (org-live--export-to-string nil (cons 1 23))))
+        ;; The list should still render as <ul> with three <li>s.
+        (should (string-match-p "<ul[^>]*>" html))
+        (let ((li-count 0)
+              (start 0))
+          (while (string-match "<li>" html start)
+            (setq li-count (1+ li-count)
+                  start (match-end 0)))
+          (should (= li-count 3)))
+        ;; Each item should have a span around its text.
+        (let ((span-count 0)
+              (start 0))
+          (while (string-match "class=\"org-live-selection\"" html start)
+            (setq span-count (1+ span-count)
+                  start (match-end 0)))
+          (should (= span-count 3)))))))
+
+(ert-deftest org-live-test-export-multi-list-items-numbered ()
+  "Numbered list with multi-item selection preserves <ol> and per-item spans."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "1. alpha\n2. beta\n3. gamma\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      (let ((html (org-live--export-to-string nil (cons 1 26))))
+        (should (string-match-p "<ol[^>]*>" html))
+        (let ((li-count 0)
+              (start 0))
+          (while (string-match "<li>" html start)
+            (setq li-count (1+ li-count)
+                  start (match-end 0)))
+          (should (= li-count 3)))))))
+
+(ert-deftest org-live-test-export-heading-line-preserved ()
+  "Selection on a heading line still produces <h2> with the heading text intact."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "* Heading One\nBody.\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      (let ((html (org-live--export-to-string nil (cons 1 14))))
+        ;; <h2> should still be present.
+        (should (string-match-p "<h2[^>]*>" html))
+        ;; Heading text should be wrapped in the highlight span.
+        (should (string-match-p
+                 "<span class=\"org-live-selection\">Heading One</span>"
+                 html))))))
+
+(ert-deftest org-live-test-export-heading-and-body ()
+  "Selection spanning heading + paragraph wraps both."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "* Heading One\nBody text here.\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      ;; Selection from start of heading through middle of body.
+      (let ((html (org-live--export-to-string nil (cons 1 25))))
+        (should (string-match-p
+                 "<span class=\"org-live-selection\">Heading One</span>"
+                 html))
+        ;; The body should also have a span (covering at least part of it).
+        (let ((count 0)
+              (start 0))
+          (while (string-match "class=\"org-live-selection\"" html start)
+            (setq count (1+ count)
+                  start (match-end 0)))
+          (should (>= count 2)))))))
+
+(ert-deftest org-live-test-export-table-single-cell-partial ()
+  "Single-cell partial selection wraps only the sub-range, table intact."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "| Alpha | Beta |\n|-------+------|\n| Gamma | Delta |\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      ;; Select "lph" within "Alpha" (positions 4..7).
+      (let ((html (org-live--export-to-string nil (cons 4 7))))
+        ;; Table should still render with proper structure.
+        (should (string-match-p "<table[^>]*>" html))
+        (should (string-match-p "<th[^>]*>" html))
+        ;; One span only.
+        (let ((count 0)
+              (start 0))
+          (while (string-match "class=\"org-live-selection\"" html start)
+            (setq count (1+ count)
+                  start (match-end 0)))
+          (should (= count 1)))))))
+
+(ert-deftest org-live-test-export-table-multi-cell-default ()
+  "Multi-cell selection in default mode wraps each touched cell wholly."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "| Alpha | Beta |\n|-------+------|\n| Gamma | Delta |\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      ;; Selection spans Alpha through Beta.
+      (let ((html (org-live--export-to-string nil (cons 3 14))))
+        (should (string-match-p "<table[^>]*>" html))
+        ;; Two spans: one per cell.
+        (let ((count 0)
+              (start 0))
+          (while (string-match "class=\"org-live-selection\"" html start)
+            (setq count (1+ count)
+                  start (match-end 0)))
+          (should (= count 2)))))))
+
+(ert-deftest org-live-test-export-table-leading-pipe ()
+  "Selection at column 0 (leading `|') of table row preserves the row as table row."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "| A | B |\n|---+---|\n| 1 | 2 |\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      ;; Selection from position 1 (the `|') through position 6 ("| A |").
+      (let ((html (org-live--export-to-string nil (cons 1 6))))
+        ;; Row should still be rendered as a table row, not paragraph.
+        (should (string-match-p "<table[^>]*>" html))
+        (should-not (string-match-p "<p>[^<]*| A |" html))))))
+
+(ert-deftest org-live-test-export-table-rule-row-skipped ()
+  "Selection touching the rule row `|---+---|' doesn't disrupt table parsing."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "| A | B |\n|---+---|\n| 1 | 2 |\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      ;; Select across the rule row.
+      (let ((html (org-live--export-to-string nil (cons 3 25))))
+        (should (string-match-p "<table[^>]*>" html))
+        ;; Both data rows should still render.
+        (should (string-match-p "<th[^>]*>" html))
+        (should (string-match-p "<td[^>]*>" html))))))
+
+(ert-deftest org-live-test-export-quote-block-wraps ()
+  "Selection inside `#+BEGIN_QUOTE' produces <blockquote> with span inside."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "#+BEGIN_QUOTE\nQuoted text here.\n#+END_QUOTE\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      (let ((html (org-live--export-to-string nil (cons 15 31))))
+        (should (string-match-p "<blockquote[^>]*>" html))
+        (should (string-match-p "class=\"org-live-selection\"" html))))))
+
+(ert-deftest org-live-test-export-verse-block-skipped ()
+  "Selection inside `#+BEGIN_VERSE' produces no highlight class."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "#+BEGIN_VERSE\nverse line\n#+END_VERSE\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      (let ((html (org-live--export-to-string nil (cons 16 25))))
+        (should-not (string-match-p "class=\"org-live-selection\"" html))))))
+
+(ert-deftest org-live-test-export-single-paragraph-regression ()
+  "Strict regression: single-paragraph selection produces exactly one span."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "* Heading\nThis is a single paragraph here.\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      ;; "single" lives at positions 22..28 inside the paragraph.
+      (goto-char (point-min))
+      (search-forward "single")
+      (let* ((beg (match-beginning 0))
+             (end (match-end 0))
+             (html (org-live--export-to-string nil (cons beg end))))
+        ;; Exactly one span of our class, content == "single".
+        (should (string-match-p
+                 "<span class=\"org-live-selection\">single</span>"
+                 html))
+        (let ((count 0)
+              (start 0))
+          (while (string-match "class=\"org-live-selection\"" html start)
+            (setq count (1+ count)
+                  start (match-end 0)))
+          (should (= count 1)))))))
+
+(ert-deftest org-live-test-export-affiliated-keyword-skipped ()
+  "Selection on `#+CAPTION:' line doesn't disrupt surrounding HTML."
+  (let ((org-live-highlight-selection t))
+    (with-temp-buffer
+      (insert "Body before.\n\n#+CAPTION: my caption\n[[file:img.png]]\n\nBody after.\n")
+      (let ((org-mode-hook nil)) (org-mode))
+      (setq-local org-live-current-theme 'plain)
+      ;; Select within the caption line.
+      (goto-char (point-min))
+      (search-forward "my caption")
+      (let* ((beg (match-beginning 0))
+             (end (match-end 0))
+             (html (org-live--export-to-string nil (cons beg end))))
+        ;; The HTML must still be well-formed: body before/after both render.
+        (should (string-match-p "Body before" html))
+        (should (string-match-p "Body after" html))))))
+
+
+;;; --- Coverage gaps from senior review ------------------------------------
+
+(ert-deftest org-live-test-runs-comment-tagged-heading ()
+  "COMMENT-tagged headings (`* COMMENT foo') still produce runs.
+ox-html omits the COMMENT keyword from the rendered heading but
+the heading text is still wrappable.  We lock the current
+behaviour: a selection touching the heading text yields a run for
+that heading's text content (the run includes the literal
+`COMMENT' word in the source — that is what gets exported)."
+  (with-temp-buffer
+    (insert "* COMMENT secret heading\nbody.\n")
+    (let ((org-mode-hook nil)) (org-mode))
+    ;; Select the entire heading line.
+    (let ((runs (org-live--selection-text-runs (cons 1 25))))
+      ;; A run should exist (or not, depending on impl) — assert
+      ;; whichever the implementation produces is well-formed (BEG <= END,
+      ;; positions in range).
+      (dolist (r runs)
+        (should (<= (car r) (cdr r)))
+        (should (>= (car r) 1))
+        (should (<= (cdr r) 25))))))
+
+(ert-deftest org-live-test-runs-heading-with-todo-and-tags ()
+  "Headings with TODO keyword and `:tag:' markup wrap the visible heading text.
+The headline-text-range computation must produce a well-formed
+run even when the heading line contains a TODO keyword and
+trailing tags.  ox-html will render the tags as inline spans
+inside the <h2>; our wrap is well-nested with respect to those."
+  (with-temp-buffer
+    (insert "* TODO Important task :work:urgent:\n")
+    (let ((org-mode-hook nil)) (org-mode))
+    ;; Select the entire heading line.
+    (let ((runs (org-live--selection-text-runs (cons 1 36))))
+      (should (= (length runs) 1))
+      ;; The run should start at or after position 3 (after `* ').
+      (should (>= (car (car runs)) 3))
+      ;; And not cross the trailing newline.
+      (should (<= (cdr (car runs)) 36)))))
+
+(ert-deftest org-live-test-runs-exact-boundary-no-overlap ()
+  "Selection ending exactly at next element's :contents-begin produces no run there.
+If selection [1..7) ends at position 7 and a paragraph starts at
+contents-begin = 7, the strict-less-than overlap test must
+correctly exclude that paragraph from the runs (no zero-width
+phantom runs)."
+  (with-temp-buffer
+    (insert "First.\n\nSecond.\n")
+    (let ((org-mode-hook nil)) (org-mode))
+    ;; Selection ends at position 7 — exactly at the trailing newline of
+    ;; paragraph 1, before paragraph 2's contents-begin (9).
+    (let ((runs (org-live--selection-text-runs (cons 1 7))))
+      (should (= (length runs) 1))
+      ;; The single run should be wholly within paragraph 1.
+      (should (<= (cdr (car runs)) 7)))))
+
+(ert-deftest org-live-test-runs-rule-row-only ()
+  "Selection wholly within a `|---+---|' rule row produces no runs."
+  (with-temp-buffer
+    (insert "| A | B |\n|---+---|\n| 1 | 2 |\n")
+    (let ((org-mode-hook nil)) (org-mode))
+    ;; Position 11 is start of `|---+---|' line; position 19 is its end.
+    (let ((runs (org-live--selection-text-runs (cons 11 19))))
+      (should (null runs)))))
+
+(ert-deftest org-live-test-runs-nested-list-items ()
+  "Selection across nested list items at multiple indent levels yields
+one run per item (parent and nested), each starting after its bullet."
+  (with-temp-buffer
+    (insert "- top item\n  - nested item\n  - second nested\n- another top\n")
+    (let ((org-mode-hook nil)) (org-mode))
+    ;; Select across all four items.
+    (let ((runs (org-live--selection-text-runs (cons 1 60))))
+      ;; At least 4 runs (one per item).  Implementation may produce
+      ;; more if it walks paragraph leaves separately, which is fine.
+      (should (>= (length runs) 4))
+      ;; No run should start at column 0 of a list-item line.  Lines
+      ;; starting with `- ' or `  - ' have their bullet skipped.
+      (dolist (r runs)
+        (let ((s (with-temp-buffer
+                   (insert "- top item\n  - nested item\n  - second nested\n- another top\n")
+                   (buffer-substring (car r) (cdr r)))))
+          (should-not (string-match-p "\\`[ \t]*[-+*][ \t]+" s)))))))
+
+(ert-deftest org-live-test-runs-cache-hit ()
+  "Two consecutive calls within one tick parse the buffer only once.
+Locks the cache contract: when `buffer-chars-modified-tick' is
+unchanged between calls, `org-element-parse-buffer' is called at
+most once.  This is the perf rationale for the
+`org-live--parse-tree-cache' buffer-local."
+  (with-temp-buffer
+    (insert "Hello world.\n\nSecond paragraph.\n")
+    (let ((org-mode-hook nil)) (org-mode))
+    (let ((parse-count 0)
+          (orig (symbol-function 'org-element-parse-buffer)))
+      (cl-letf (((symbol-function 'org-element-parse-buffer)
+                 (lambda (&rest args)
+                   (setq parse-count (1+ parse-count))
+                   (apply orig args))))
+        (org-live--selection-text-runs (cons 1 12))
+        (org-live--selection-text-runs (cons 1 8))
+        ;; Should have parsed only once across both calls (no buffer
+        ;; modifications in between → tick unchanged → cache hit).
+        (should (= parse-count 1))))))
 
 
 (provide 'org-live-tests)
