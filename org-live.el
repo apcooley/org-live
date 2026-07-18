@@ -1535,6 +1535,29 @@ post-command processing in the source buffer."
   (remove-hook 'post-command-hook
                #'org-live--post-command-hook t))
 
+(defun org-live--disable-other-previews ()
+  "Disable `impatient-mode' in every other buffer, returning their names.
+Mirrors the toggle-off branch of `org-live-keystroke-preview':
+removes follow hooks, clears the user filter, turns
+`impatient-mode' off.  Skips the current buffer.
+
+ponytail: targets any buffer with `impatient-mode' on, not just
+ones org-live turned on.  If a non-org-live consumer of
+`impatient-mode' shows up, gate this on a buffer-local marker
+set in `org-live-keystroke-preview'."
+  (let ((self (current-buffer))
+        (killed nil))
+    (dolist (buf (buffer-list))
+      (when (and (not (eq buf self))
+                 (buffer-live-p buf)
+                 (buffer-local-value 'impatient-mode buf))
+        (with-current-buffer buf
+          (ignore-errors (org-live--remove-follow-hooks))
+          (ignore-errors (imp-set-user-filter nil))
+          (ignore-errors (impatient-mode -1)))
+        (push (buffer-name buf) killed)))
+    (nreverse killed)))
+
 ;;;###autoload
 (defun org-live-keystroke-preview ()
   "Toggle keystroke-level live HTML preview of the current Org buffer.
@@ -1542,6 +1565,13 @@ Starts `simple-httpd' if needed, enables `impatient-mode' with an
 Org-export filter, and opens the live URL in the default browser.
 Toggling off clears the user filter and emits a confirmation
 message.
+
+Only one keystroke preview can be active at a time.  Enabling the
+preview in a buffer first disables `impatient-mode' (and clears
+the org-live filter and follow hooks) in every other buffer where
+it is currently on, so that the new preview is the sole live
+page.  The number of displaced previews is included in the
+confirmation message.
 
 When `org-live-follow-window' is non-nil (the default), enabling
 the preview also installs a buffer-local idle timer at
@@ -1571,14 +1601,22 @@ again."
   (cond
    (impatient-mode
     (condition-case err
-        (progn
+        (let ((displaced (org-live--disable-other-previews)))
           (imp-set-user-filter #'org-live--impatient-filter)
           (org-live--install-follow-hooks)
           (let ((url (format "http://localhost:%d/imp/live/%s/"
                              httpd-port
                              (url-hexify-string (buffer-name)))))
             (browse-url url)
-            (message "org-live keystroke preview at %s" url)))
+            (cond
+             ((null displaced)
+              (message "org-live keystroke preview at %s" url))
+             ((= 1 (length displaced))
+              (message "org-live keystroke preview at %s (replaced %s)"
+                       url (car displaced)))
+             (t
+              (message "org-live keystroke preview at %s (replaced %d previews)"
+                       url (length displaced))))))
       (error
        ;; Roll back: clear filter, turn impatient-mode back off, and
        ;; surface the original error so the user knows why.
