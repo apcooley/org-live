@@ -269,16 +269,16 @@ Skips src, example, verse, and comment blocks."
     (goto-char (point-min))
     (let ((block-depth 0))
       (while (re-search-forward
-              (concat "`\\([^` \t\n]+\\)`"
+              (concat "`\\([^`\n]+\\)`"
                       "\\|"
                       "#\\+\\(begin\\|end\\)_\\(src\\|example\\|verse\\|comment\\)")
               nil t)
         (cond
-         ((match-beginning 2)
-          (setq block-depth (1+ block-depth)))
-         ((match-beginning 3)
-          (setq block-depth (1- block-depth)))
-         ((and (match-beginning 1) (<= block-depth 0)
+         ((not (match-beginning 1))
+          (if (string= (match-string 2) "begin")
+              (setq block-depth (1+ block-depth))
+            (setq block-depth (1- block-depth))))
+         ((and (<= block-depth 0)
                (not (org-in-src-block-p)))
           (let ((mb (match-beginning 0))
                 (me (match-end 0))
