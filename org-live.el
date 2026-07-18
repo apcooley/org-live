@@ -250,6 +250,45 @@ who want this can override manually with the same one-liner."
   :group 'org-live)
 
 
+;;; --- Backtick-to-verbatim pre-export filter ------------------------------
+
+(defcustom org-live-convert-backticks t
+  "If non-nil, convert markdown-style backtick code to =verbatim= before export.
+Org parser hardcodes emphasis markers and does not recognize
+backticks as verbatim delimiters.  Without this, backtick-wrapped
+text renders as literal text and underscores trigger subscript
+formatting.  Skips src, example, verse, and comment blocks."
+  :type 'boolean
+  :group 'org-live)
+
+(defun org-live--convert-backticks (&optional _backend)
+  "Convert markdown backtick text to =verbatim= before org export.
+Runs as an org-export-before-processing hook on the buffer copy.
+Skips src, example, verse, and comment blocks."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((block-depth 0))
+      (while (re-search-forward
+              (concat "`\\([^` \t\n]+\\)`"
+                      "\\|"
+                      "#\\+\\(begin\\|end\\)_\\(src\\|example\\|verse\\|comment\\)")
+              nil t)
+        (cond
+         ((match-beginning 2)
+          (setq block-depth (1+ block-depth)))
+         ((match-beginning 3)
+          (setq block-depth (1- block-depth)))
+         ((and (match-beginning 1) (<= block-depth 0)
+               (not (org-in-src-block-p)))
+          (let ((mb (match-beginning 0))
+                (me (match-end 0))
+                (txt (match-string 1)))
+            (goto-char mb)
+            (delete-region mb me)
+            (insert (format "=%s=" txt))
+            (goto-char (+ mb 2 (length txt))))))))))
+
+
 ;;; --- Theme registry ------------------------------------------------------
 
 (defvar org-live--themes-alist nil
@@ -1213,7 +1252,12 @@ of entries) trip an Emacs 30 menu bug:
          (merged (org-live--merge-plists org-live--default-export-options
                                          theme-options))
          (org-mode-hook nil)
-         (org-export-show-temporary-export-buffer nil))
+         (org-export-show-temporary-export-buffer nil)
+         (org-export-before-processing-functions
+          (if org-live-convert-backticks
+              (cons #'org-live--convert-backticks
+                    (or org-export-before-processing-functions nil))
+            org-export-before-processing-functions)))
     ;; Inject selection markers first so cursor-anchor's added newline
     ;; does not shift the selection range.  Selection markers are
     ;; inline (no new lines), so they don't shift anything else.
